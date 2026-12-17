@@ -111,3 +111,22 @@ code.todo            INFO   0 TODO/FIXME/stub markers
 docs.progress        PASS   updated 0.0 h ago
 tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 0, deleted test files: 0
 ```
+
+---
+
+## Phase 4 — 修复 B1/B2 崩溃缺陷 + 纯 C++ Byte-Level BPE 分词器与流式多轮对话
+
+- **完成内容**：
+  1. **修复 Bug B1（Arena 作用域回收）**：在 [memory.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/memory.h) 新增 `ArenaAllocator::mark()/restore()` 与 RAII `ArenaScope`（保留 `peak_offset_`），并在 `gemv_q8_0_*`、`gemm_q8_0_avx2`（[quant_kernels.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/ops/quant_kernels.cpp)）及 `paged_attention_decode`（[paged_kv_cache.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/kv_cache/paged_kv_cache.cpp)）内按作用域即时回收草稿内存。
+  2. **修复 Bug B2（Chunked Prefill）**：在 [llama_model.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/model/llama_model.cpp) 实现 `kPrefillChunkSize = 256` 分块预填充（支持任意长序列与跨 chunk `--dump` 拼接）。
+  3. **收紧单测与补充回归**：[test_all.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/tests/test_all.cpp) 在保留原有断言的前提下新增 `Q8_0` `> 0.999` 门限断言、新增 `M=600` 跨 chunk（FP32 & INT8）回归测试及 `StreamingDecoder` 半截 UTF-8 缓冲单测（`8/8` 测试套件全部通过）。
+  4. **纯 C++20 Qwen2 Byte-Level BPE 分词器**：通过 [gen_unicode_tables.py](file:///d:/Antigravity%20IDE/Code/mini-infer/tools/gen_unicode_tables.py) 生成紧凑 `constexpr` Unicode 表（[unicode_tables.h](file:///d:/Antigravity%20IDE/Code/mini-infer/src/engine/unicode_tables.h)），在 [tokenizer.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/engine/tokenizer.cpp) 实现 Special Tokens 优先切分 → Unicode NFC 归一化 → 手写 UTF-8 码点级 7 分支预切分（无 `std::regex`）→ GPT-2 Byte-to-Unicode + 最小堆 BPE 合并与 `StreamingDecoder`。
+  5. **流式多轮对话 CLI**：[main.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/cli/main.cpp) 新增 `--chat`、`--system`、`--tokenize`、`--tokenize-batch` 与 Windows `SetConsoleOutputCP(CP_UTF8)`，支持 ChatML 模板、EOS（`151645/151643`）停机及跨轮增量复用 `PagedKVCacheManager`。
+- **Phase 4 Gate 实测证据**：
+  - 压力复现：`M=150 --backend int8` 通过（`Arena peak: 8751.56 KB`）；`M=600 --backend avx2` 通过（`Arena peak: 13570 KB`）。
+  - [tokenizer_cases.py](file:///d:/Antigravity%20IDE/Code/mini-infer/tools/tokenizer_cases.py) `--check`（1,250 条覆盖中英混排、缩进代码、`\r\n`、大小写缩写、多位数、4 字节 Emoji、ZWJ、NFD→NFC 及全量 22 个 Special Tokens）：
+    - `Encode parity    : 1250/1250 exact match`（100.0%）
+    - `Decode parity    : 1250/1250 exact match`（100.0%）
+    - `Streaming parity : 1250/1250 exact match`（100.0%）
+  - 2 轮中文 `--chat --backend int8` 实测：Turn 1 生成流畅中文并在 EOS 停止（`kv_len=59`）；Turn 2 增量复用 `59` 个历史 KV token 并准确指代上文回答。
+- **下一步**：推进 Phase 5（消除 decode 热路径及 `Sampler` 堆分配并用重载 `operator new` 计数证明零分配、P/E 核 OpenMP 调优、与 `llama.cpp` 同配置冷缓存对比基准）。

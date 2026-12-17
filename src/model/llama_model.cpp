@@ -50,8 +50,9 @@ void vec_add_inplace(float* dst, const float* src, int32_t n) {
     }
 }
 
-void write_bin_file(const std::string& path, const float* data, std::size_t count) {
-    std::ofstream out(path, std::ios::binary);
+void write_bin_file(const std::string& path, const float* data, std::size_t count, bool append = false) {
+    const auto mode = append ? (std::ios::binary | std::ios::app) : (std::ios::binary | std::ios::trunc);
+    std::ofstream out(path, mode);
     if (!out.is_open()) {
         throw std::runtime_error("Failed to open dump file: " + path);
     }
@@ -73,7 +74,7 @@ LlamaModel::LlamaModel(const ModelConfig& cfg, BackendType backend)
       backend_(backend),
       tokenizer_(cfg.vocab_size),
       arena_(0) {
-    init_arena(std::min<int32_t>(cfg.max_seq_len, 512));
+    init_arena(std::min<int32_t>(cfg.max_seq_len, kPrefillChunkSize));
     init_rope_cache();
 }
 
@@ -83,7 +84,7 @@ void LlamaModel::init_arena(int32_t max_batch_tokens) {
     const std::size_t kv_dim = static_cast<std::size_t>(cfg_.kv_dim());
     const std::size_t hidden = static_cast<std::size_t>(cfg_.hidden_dim);
     const std::size_t q8_pad = static_cast<std::size_t>(std::max(dim, hidden) + 64);
-    const std::size_t max_seq = static_cast<std::size_t>(std::min<int32_t>(std::max<int32_t>(cfg_.max_seq_len, 512), 4096));
+    const std::size_t max_seq = static_cast<std::size_t>(std::max<int32_t>(cfg_.max_seq_len, 4096));
 
     const std::size_t bytes =
         (max_m * (5 * dim + 2 * kv_dim + 2 * hidden) + max_seq + 8192) * sizeof(float)
@@ -346,28 +347,115 @@ std::unique_ptr<LlamaModel> LlamaModel::load_from_minf(
         }
         model->total_fp32_floats_ = float_count;
 
-        // Load optional tokenizer.vocab blob for readable decoding
-        auto tv_it = dir.find("tokenizer.vocab");
-        if (tv_it != dir.end()) {
-            const uint8_t* tv = base + tv_it->second->offset;
-            const std::size_t tv_sz = static_cast<std::size_t>(tv_it->second->nbytes);
-            if (tv_sz >= sizeof(uint32_t)) {
-                uint32_t count = 0;
-                std::memcpy(&count, tv, sizeof(uint32_t));
-                std::size_t off = sizeof(uint32_t);
-                std::vector<std::string> vocab_strs;
-                vocab_strs.reserve(count);
-                for (uint32_t i = 0; i < count && off + sizeof(uint32_t) <= tv_sz; ++i) {
-                    uint32_t slen = 0;
-                    std::memcpy(&slen, tv + off, sizeof(uint32_t));
-                    off += sizeof(uint32_t);
-                    if (off + slen > tv_sz) break;
-                    vocab_strs.emplace_back(reinterpret_cast<const char*>(tv + off), slen);
-                    off += slen;
+        // Load tokenizer.vocab, tokenizer.merges, and tokenizer.special_tokens blobs
+        auto parse_str_list_blob = [&](const char* blob_name) -> std::vector<std::string> {
+            std::vector<std::string> result;
+            auto it = dir.find(blob_name);
+            if (it == dir.end()) return result;
+            const uint8_t* ptr = base + it->second->offset;
+            const std::size_t sz = static_cast<std::size_t>(it->second->nbytes);
+            if (sz < sizeof(uint32_t)) return result;
+            uint32_t count = 0;
+            std::memcpy(&count, ptr, sizeof(uint32_t));
+            std::size_t off = sizeof(uint32_t);
+            result.reserve(count);
+            for (uint32_t i = 0; i < count && off + sizeof(uint32_t) <= sz; ++i) {
+                uint32_t slen = 0;
+                std::memcpy(&slen, ptr + off, sizeof(uint32_t));
+                off += sizeof(uint32_t);
+                if (off + slen > sz) break;
+                result.emplace_back(reinterpret_cast<const char*>(ptr + off), slen);
+                off += slen;
+            }
+            return result;
+        };
+
+        auto parse_special_tokens_json = [&]() -> std::vector<std::pair<std::string, int32_t>> {
+            std::vector<std::pair<std::string, int32_t>> out;
+            auto it = dir.find("tokenizer.special_tokens");
+            if (it == dir.end()) return out;
+            const char* p = reinterpret_cast<const char*>(base + it->second->offset);
+            const std::size_t sz = static_cast<std::size_t>(it->second->nbytes);
+            std::size_t i = 0;
+            auto skip_ws = [&]() {
+                while (i < sz && (p[i] == ' ' || p[i] == '\t' || p[i] == '\r' || p[i] == '\n')) ++i;
+            };
+            auto parse_json_str = [&](std::string& s) -> bool {
+                skip_ws();
+                if (i >= sz || p[i] != '"') return false;
+                ++i;
+                s.clear();
+                while (i < sz && p[i] != '"') {
+                    if (p[i] == '\\' && i + 1 < sz) {
+                        ++i;
+                        char esc = p[i++];
+                        switch (esc) {
+                            case '"': s.push_back('"'); break;
+                            case '\\': s.push_back('\\'); break;
+                            case '/': s.push_back('/'); break;
+                            case 'b': s.push_back('\b'); break;
+                            case 'f': s.push_back('\f'); break;
+                            case 'n': s.push_back('\n'); break;
+                            case 'r': s.push_back('\r'); break;
+                            case 't': s.push_back('\t'); break;
+                            case 'u':
+                                if (i + 4 <= sz) {
+                                    uint32_t cp = static_cast<uint32_t>(std::stoul(std::string(p + i, 4), nullptr, 16));
+                                    i += 4;
+                                    if (cp < 0x80) s.push_back(static_cast<char>(cp));
+                                    else if (cp < 0x800) {
+                                        s.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                                        s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                                    } else {
+                                        s.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                                        s.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                                        s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                                    }
+                                }
+                                break;
+                            default: s.push_back(esc); break;
+                        }
+                    } else {
+                        s.push_back(p[i++]);
+                    }
                 }
-                if (static_cast<int32_t>(vocab_strs.size()) == cfg.vocab_size) {
-                    model->tokenizer_.load_vocab(std::move(vocab_strs));
+                if (i >= sz || p[i] != '"') return false;
+                ++i;
+                return true;
+            };
+            skip_ws();
+            if (i >= sz || p[i] != '{') return out;
+            ++i;
+            while (i < sz) {
+                skip_ws();
+                if (i < sz && p[i] == '}') break;
+                if (i < sz && p[i] == ',') { ++i; continue; }
+                std::string key;
+                if (!parse_json_str(key)) break;
+                skip_ws();
+                if (i >= sz || p[i] != ':') break;
+                ++i;
+                skip_ws();
+                bool neg = false;
+                if (i < sz && p[i] == '-') { neg = true; ++i; }
+                int64_t val = 0;
+                while (i < sz && p[i] >= '0' && p[i] <= '9') {
+                    val = val * 10 + (p[i++] - '0');
                 }
+                if (neg) val = -val;
+                out.emplace_back(std::move(key), static_cast<int32_t>(val));
+            }
+            return out;
+        };
+
+        std::vector<std::string> vocab_strs = parse_str_list_blob("tokenizer.vocab");
+        std::vector<std::string> merge_strs = parse_str_list_blob("tokenizer.merges");
+        std::vector<std::pair<std::string, int32_t>> special_toks = parse_special_tokens_json();
+        if (static_cast<int32_t>(vocab_strs.size()) == cfg.vocab_size) {
+            if (!merge_strs.empty()) {
+                model->tokenizer_.load_bpe(std::move(vocab_strs), std::move(merge_strs), std::move(special_toks));
+            } else {
+                model->tokenizer_.load_vocab(std::move(vocab_strs));
             }
         }
     }
@@ -587,10 +675,50 @@ bool LlamaModel::forward_prefill(
         return forward_token(seq_id, tokens[0], start_pos, kv_cache, logits_out);
     }
 
-    const int32_t M = static_cast<int32_t>(tokens.size());
-    if (start_pos < 0 || start_pos + M > cfg_.max_seq_len) {
+    const int32_t total = static_cast<int32_t>(tokens.size());
+    if (start_pos < 0 || start_pos + total > cfg_.max_seq_len) {
         return false;
     }
+    if (do_dump) {
+        std::filesystem::create_directories(dump_dir);
+    }
+
+    int32_t processed = 0;
+    while (processed < total) {
+        const int32_t chunk_len = std::min<int32_t>(kPrefillChunkSize, total - processed);
+        const bool is_last = (processed + chunk_len == total);
+        const bool append_dump = (processed > 0);
+        if (!forward_prefill_chunk(
+                seq_id,
+                tokens.data() + processed,
+                chunk_len,
+                start_pos + processed,
+                kv_cache,
+                logits_out,
+                is_last,
+                dump_dir,
+                append_dump)) {
+            return false;
+        }
+        processed += chunk_len;
+    }
+    return true;
+}
+
+bool LlamaModel::forward_prefill_chunk(
+    int32_t seq_id,
+    const int32_t* tokens,
+    int32_t M,
+    int32_t start_pos,
+    PagedKVCacheManager& kv_cache,
+    float* logits_out,
+    bool compute_logits,
+    const std::string& dump_dir,
+    bool append_dump) {
+    if (M <= 0) {
+        return false;
+    }
+    const bool do_dump = !dump_dir.empty();
 
     std::vector<int32_t> slot_blks(M);
     std::vector<int32_t> slot_offs(M);
@@ -601,10 +729,6 @@ bool LlamaModel::forward_prefill(
         if (!kv_cache.append_token_slot(seq_id, slot_blks[m], slot_offs[m])) {
             return false;
         }
-    }
-
-    if (do_dump) {
-        std::filesystem::create_directories(dump_dir);
     }
 
     arena_.reset();
@@ -631,7 +755,7 @@ bool LlamaModel::forward_prefill(
     }
 
     if (do_dump) {
-        write_bin_file(dump_dir + "/embedding.bin", X, static_cast<std::size_t>(M) * dim);
+        write_bin_file(dump_dir + "/embedding.bin", X, static_cast<std::size_t>(M) * dim, append_dump);
     }
 
     for (int32_t l = 0; l < cfg_.n_layers; ++l) {
@@ -701,7 +825,7 @@ bool LlamaModel::forward_prefill(
         if (do_dump) {
             char name_buf[32];
             std::snprintf(name_buf, sizeof(name_buf), "/layer_%02d.bin", l);
-            write_bin_file(dump_dir + name_buf, X, static_cast<std::size_t>(M) * dim);
+            write_bin_file(dump_dir + name_buf, X, static_cast<std::size_t>(M) * dim, append_dump);
         }
     }
 
@@ -715,22 +839,25 @@ bool LlamaModel::forward_prefill(
                 rmsnorm_naive(xbm, xm, final_norm_, dim, cfg_.rms_norm_eps);
             }
         }
-        write_bin_file(dump_dir + "/final_norm.bin", XB, static_cast<std::size_t>(M) * dim);
-        const float* last_xb = XB + static_cast<std::size_t>(M - 1) * dim;
-        linear_vec(logits_out, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, last_xb, cfg_.vocab_size, dim);
-        write_bin_file(dump_dir + "/logits.bin", logits_out, static_cast<std::size_t>(cfg_.vocab_size));
+        write_bin_file(dump_dir + "/final_norm.bin", XB, static_cast<std::size_t>(M) * dim, append_dump);
+        if (compute_logits && logits_out) {
+            const float* last_xb = XB + static_cast<std::size_t>(M - 1) * dim;
+            linear_vec(logits_out, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, last_xb, cfg_.vocab_size, dim);
+            write_bin_file(dump_dir + "/logits.bin", logits_out, static_cast<std::size_t>(cfg_.vocab_size), false);
+        }
         return true;
     }
 
-    const float* last_x = X + static_cast<std::size_t>(M - 1) * dim;
-    float* last_xb = XB;
-    if (use_avx2) {
-        rmsnorm_avx2(last_xb, last_x, final_norm_, dim, cfg_.rms_norm_eps);
-    } else {
-        rmsnorm_naive(last_xb, last_x, final_norm_, dim, cfg_.rms_norm_eps);
+    if (compute_logits && logits_out) {
+        const float* last_x = X + static_cast<std::size_t>(M - 1) * dim;
+        float* last_xb = XB;
+        if (use_avx2) {
+            rmsnorm_avx2(last_xb, last_x, final_norm_, dim, cfg_.rms_norm_eps);
+        } else {
+            rmsnorm_naive(last_xb, last_x, final_norm_, dim, cfg_.rms_norm_eps);
+        }
+        linear_vec(logits_out, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, last_xb, cfg_.vocab_size, dim);
     }
-
-    linear_vec(logits_out, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, last_xb, cfg_.vocab_size, dim);
     return true;
 }
 

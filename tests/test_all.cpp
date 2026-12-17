@@ -192,6 +192,8 @@ void test_quantization_q8_0() {
         double sim_avx   = cosine_similarity(y_fp32.data(), y_q8_avx.data(), out_dim);
         CHECK_TRUE(sim_naive > 0.998, "gemv_q8_0_naive cosine_sim < 0.998");
         CHECK_TRUE(sim_avx > 0.998, "gemv_q8_0_avx2 cosine_sim < 0.998");
+        CHECK_TRUE(sim_naive > 0.999, "gemv_q8_0_naive cosine_sim < 0.999");
+        CHECK_TRUE(sim_avx > 0.999, "gemv_q8_0_avx2 cosine_sim < 0.999");
 
         // Compare GEMM Q8_0 vs FP32
         const int32_t M = 5;
@@ -202,6 +204,7 @@ void test_quantization_q8_0() {
         gemm_q8_0_avx2(C_q8.data(), A.data(), qm, M, &scratch);
         double gemm_sim = cosine_similarity(C_fp32.data(), C_q8.data(), C_fp32.size());
         CHECK_TRUE(gemm_sim > 0.998, "gemm_q8_0_avx2 cosine_sim < 0.998");
+        CHECK_TRUE(gemm_sim > 0.999, "gemm_q8_0_avx2 cosine_sim < 0.999");
     }
 
     std::cout << "  [PASS] test_quantization_q8_0\n";
@@ -551,6 +554,84 @@ void test_minf_v2_and_qkv_bias() {
     std::cout << "  [PASS] test_minf_v2_and_qkv_bias\n";
 }
 
+void test_chunked_prefill_and_arena_scope() {
+    g_tests_run++;
+
+    ModelConfig cfg;
+    cfg.dim = 64;
+    cfg.hidden_dim = 192;
+    cfg.n_layers = 4;
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 2;
+    cfg.vocab_size = 128;
+    cfg.max_seq_len = 1024;
+    cfg.kv_block_size = 16;
+
+    auto model = LlamaModel::create_synthetic(cfg, 404, BackendType::AVX2_FP32, true);
+    const int32_t M = 600; // > LlamaModel::kPrefillChunkSize (256) and > old 512 hard limit
+    std::vector<int32_t> prompt(M);
+    for (int32_t i = 0; i < M; ++i) {
+        prompt[i] = (i * 7 + 3) % cfg.vocab_size;
+    }
+
+    for (BackendType bt : {BackendType::AVX2_FP32, BackendType::AVX2_INT8}) {
+        model->set_backend(bt);
+        PagedKVCacheManager kv_chunked(cfg, 48), kv_seq(cfg, 48);
+        kv_chunked.allocate_sequence(0);
+        kv_seq.allocate_sequence(0);
+
+        std::vector<float> logits_chunked(cfg.vocab_size), logits_seq(cfg.vocab_size);
+        CHECK_TRUE(model->forward_prefill(0, prompt, 0, kv_chunked, logits_chunked.data()),
+                   std::string("chunked prefill failed for ") + backend_name(bt));
+        CHECK_TRUE(model->arena_peak_bytes() <= model->arena_capacity_bytes(),
+                   "arena peak exceeded capacity");
+
+        for (int32_t i = 0; i < M; ++i) {
+            CHECK_TRUE(model->forward_token(0, prompt[i], i, kv_seq, logits_seq.data()),
+                       "token-by-token reference failed");
+        }
+
+        const double err = max_abs_diff(logits_chunked.data(), logits_seq.data(), cfg.vocab_size);
+        const double sim = cosine_similarity(logits_chunked.data(), logits_seq.data(), cfg.vocab_size);
+        // Note: INT8 gemm_q8_0_avx2 and gemv_q8_0_avx2 compute the exact same Q8_0 integer dot math
+        CHECK_TRUE(err < 1e-4, std::string(backend_name(bt)) + " M=600 chunked vs seq err=" + std::to_string(err));
+        CHECK_TRUE(sim > 0.99999, std::string(backend_name(bt)) + " M=600 chunked vs seq sim=" + std::to_string(sim));
+        kv_chunked.free_sequence(0);
+        kv_seq.free_sequence(0);
+    }
+
+    std::cout << "  [PASS] test_chunked_prefill_and_arena_scope (M=600 FP32 & INT8)\n";
+}
+
+void test_streaming_utf8_decoder() {
+    g_tests_run++;
+
+    Tokenizer tok(6);
+    tok.load_vocab({
+        "A",
+        "\xE4\xBD",         // first 2 bytes of '你' (U+4F60)
+        "\xA0",             // last byte of '你'
+        "\xF0\x9F",         // first 2 bytes of '👋' (U+1F44B)
+        "\x91\x8B",         // last 2 bytes of '👋'
+        "!"
+    });
+
+    StreamingDecoder dec(tok);
+    CHECK_TRUE(dec.push(0) == "A", "ASCII push failed");
+    CHECK_TRUE(dec.push(1).empty(), "incomplete 3-byte UTF-8 emitted early");
+    CHECK_TRUE(dec.push(2) == "\xE4\xBD\xA0", "completed 3-byte CJK char mismatch");
+    CHECK_TRUE(dec.push(3).empty(), "incomplete 4-byte UTF-8 emitted early");
+    CHECK_TRUE(dec.push(4) == "\xF0\x9F\x91\x8B", "completed 4-byte Emoji mismatch");
+    CHECK_TRUE(dec.push(5) == "!", "trailing ASCII push failed");
+    CHECK_TRUE(dec.flush().empty(), "flush should be empty on clean stream");
+
+    // Trailing truncated UTF-8 sequence should flush safely without dropping bytes silently
+    CHECK_TRUE(dec.push(1).empty(), "incomplete prefix should buffer");
+    CHECK_TRUE(!dec.flush().empty(), "truncated tail should flush replacement");
+
+    std::cout << "  [PASS] test_streaming_utf8_decoder\n";
+}
+
 } // namespace
 
 int main() {
@@ -561,6 +642,8 @@ int main() {
     test_scheduler_and_preemption();
     test_end_to_end_python_golden();
     test_minf_v2_and_qkv_bias();
+    test_chunked_prefill_and_arena_scope();
+    test_streaming_utf8_decoder();
 
     std::cout << "\nSummary: " << (g_tests_run - g_tests_failed) << "/" << g_tests_run << " test suites passed.\n";
     return (g_tests_failed == 0) ? 0 : 1;

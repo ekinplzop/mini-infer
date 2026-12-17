@@ -12,6 +12,16 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 using namespace mini_infer;
 
 namespace {
@@ -23,10 +33,15 @@ void print_usage() {
               << "  --model <path>        Path to .minf model weights (required)\n"
               << "  --inspect             Validate .minf v2 tensor directory & CRC32 checksums\n"
               << "  --dump <dir>          Dump prefill hidden states & logits + greedy_tokens.json\n"
+              << "  --tokenize <text>     Encode text with C++ BPE tokenizer and print IDs\n"
+              << "  --tokenize-batch <in.bin> <out.bin>\n"
+              << "                        Batch encode/decode binary cases for parity testing\n"
+              << "  --chat                Interactive / piped multi-turn ChatML streaming mode\n"
+              << "  --system <text>       System prompt for --chat mode\n"
               << "  --prompt <text>       Input prompt string\n"
               << "  --tokens <ids>        Comma-separated token IDs (e.g. 1,2,3,4)\n"
               << "  --backend <mode>      naive | avx2 | int8 (default: avx2)\n"
-              << "  --max-tokens <N>      Max tokens to generate (default: 16)\n"
+              << "  --max-tokens <N>      Max tokens to generate per turn (default: 64 in chat, 16 otherwise)\n"
               << "  --temp <float>        Sampling temperature (default: 0.0 greedy)\n"
               << "  --top-k <int>         Top-k sampling (default: 40)\n"
               << "  --top-p <float>       Top-p nucleus sampling (default: 0.9)\n"
@@ -74,16 +89,212 @@ int run_inspect(const std::string& model_path) {
     return rep.all_valid ? 0 : 1;
 }
 
+int run_tokenize_batch(const Tokenizer& tok, const std::string& in_path, const std::string& out_path) {
+    std::ifstream in(in_path, std::ios::binary);
+    if (!in.is_open()) {
+        std::cerr << "Failed to open input batch: " << in_path << "\n";
+        return 1;
+    }
+    std::ofstream out(out_path, std::ios::binary);
+    if (!out.is_open()) {
+        std::cerr << "Failed to open output batch: " << out_path << "\n";
+        return 1;
+    }
+
+    uint32_t num_cases = 0;
+    in.read(reinterpret_cast<char*>(&num_cases), sizeof(uint32_t));
+    out.write(reinterpret_cast<const char*>(&num_cases), sizeof(uint32_t));
+
+    for (uint32_t c = 0; c < num_cases; ++c) {
+        uint32_t byte_len = 0;
+        in.read(reinterpret_cast<char*>(&byte_len), sizeof(uint32_t));
+        std::string text(byte_len, '\0');
+        if (byte_len > 0) {
+            in.read(text.data(), byte_len);
+        }
+
+        const std::vector<int32_t> ids = tok.encode(text);
+        const std::string decoded = tok.decode_sequence(ids);
+
+        StreamingDecoder sdec(tok);
+        std::string streamed;
+        for (int32_t id : ids) {
+            streamed += sdec.push(id);
+        }
+        streamed += sdec.flush();
+
+        const uint32_t n_ids = static_cast<uint32_t>(ids.size());
+        const uint32_t dec_len = static_cast<uint32_t>(decoded.size());
+        const uint32_t str_len = static_cast<uint32_t>(streamed.size());
+
+        out.write(reinterpret_cast<const char*>(&n_ids), sizeof(uint32_t));
+        if (n_ids > 0) {
+            out.write(reinterpret_cast<const char*>(ids.data()), n_ids * sizeof(int32_t));
+        }
+        out.write(reinterpret_cast<const char*>(&dec_len), sizeof(uint32_t));
+        if (dec_len > 0) {
+            out.write(decoded.data(), dec_len);
+        }
+        out.write(reinterpret_cast<const char*>(&str_len), sizeof(uint32_t));
+        if (str_len > 0) {
+            out.write(streamed.data(), str_len);
+        }
+    }
+    return 0;
+}
+
+int run_chat_mode(
+    LlamaModel& model,
+    const std::string& system_prompt,
+    const std::string& single_prompt,
+    int32_t max_tokens,
+    SamplerConfig samp_cfg) {
+    const auto& cfg = model.config();
+    const Tokenizer& tok = model.tokenizer();
+
+    // Pre-allocate generous paged KV blocks for multi-turn incremental conversation (e.g., up to 4096 tokens)
+    const int32_t max_ctx_tokens = std::min<int32_t>(cfg.max_seq_len, 4096);
+    const int32_t num_blocks = std::max<int32_t>(16, (max_ctx_tokens + cfg.kv_block_size - 1) / cfg.kv_block_size);
+    PagedKVCacheManager kv_cache(cfg, num_blocks);
+    kv_cache.allocate_sequence(0);
+
+    Sampler sampler(samp_cfg);
+    std::vector<float> logits(cfg.vocab_size);
+    StreamingDecoder sdec(tok);
+
+    int32_t cur_pos = 0;
+    bool has_unfed_token = false;
+    int32_t unfed_token = -1;
+    int32_t turn = 0;
+
+    auto process_turn = [&](const std::string& user_text) -> bool {
+        turn += 1;
+        std::string delta_text;
+        if (turn == 1) {
+            delta_text = "<|im_start|>system\n" + system_prompt + "<|im_end|>\n"
+                       + "<|im_start|>user\n" + user_text + "<|im_end|>\n<|im_start|>assistant\n";
+        } else {
+            delta_text = "<|im_end|>\n<|im_start|>user\n" + user_text + "<|im_end|>\n<|im_start|>assistant\n";
+        }
+
+        std::vector<int32_t> delta_tokens;
+        if (has_unfed_token) {
+            delta_tokens.push_back(unfed_token);
+            has_unfed_token = false;
+        }
+        std::vector<int32_t> encoded = tok.encode(delta_text);
+        delta_tokens.insert(delta_tokens.end(), encoded.begin(), encoded.end());
+
+        if (cur_pos + static_cast<int32_t>(delta_tokens.size()) + 1 >= max_ctx_tokens) {
+            std::cerr << "\n[chat] Context limit reached (" << max_ctx_tokens << " tokens).\n";
+            return false;
+        }
+
+        std::cerr << "[chat] Turn " << turn << ": reusing " << cur_pos
+                  << " KV tokens from cache, prefilling " << delta_tokens.size() << " new tokens\n";
+
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!model.forward_prefill(0, delta_tokens, cur_pos, kv_cache, logits.data())) {
+            std::cerr << "[chat] Prefill failed\n";
+            return false;
+        }
+        cur_pos += static_cast<int32_t>(delta_tokens.size());
+        const auto t_prefill = std::chrono::steady_clock::now();
+
+        sdec.reset();
+        std::cout << "Assistant: " << std::flush;
+
+        int32_t next_tok = sampler.sample(logits.data(), cfg.vocab_size);
+        int32_t generated_count = 0;
+
+        while (generated_count < max_tokens) {
+            if (tok.is_eos_token(next_tok)) {
+                break;
+            }
+            const std::string piece = sdec.push(next_tok);
+            if (!piece.empty()) {
+                std::cout << piece << std::flush;
+            }
+            generated_count += 1;
+            if (generated_count >= max_tokens || cur_pos + 1 >= max_ctx_tokens) {
+                unfed_token = next_tok;
+                has_unfed_token = true;
+                break;
+            }
+            if (!model.forward_token(0, next_tok, cur_pos, kv_cache, logits.data())) {
+                break;
+            }
+            cur_pos += 1;
+            next_tok = sampler.sample(logits.data(), cfg.vocab_size);
+        }
+
+        const std::string tail = sdec.flush();
+        if (!tail.empty()) {
+            std::cout << tail;
+        }
+        std::cout << "\n" << std::flush;
+
+        const auto t_end = std::chrono::steady_clock::now();
+        const double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t0).count();
+        const double decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
+        std::cerr << "[chat] Turn " << turn << " generated " << generated_count
+                  << " tokens (prefill=" << std::fixed << std::setprecision(1) << prefill_ms
+                  << " ms, decode=" << decode_ms << " ms, kv_len=" << kv_cache.seq_len(0) << ")\n";
+        return true;
+    };
+
+    if (!single_prompt.empty()) {
+        process_turn(single_prompt);
+    } else {
+        std::cout << "[mini-infer chat] Backend=" << backend_name(model.backend())
+                  << " (type /exit or EOF to quit)\n";
+        std::string line;
+        while (true) {
+            std::cout << "User> " << std::flush;
+            if (!std::getline(std::cin, line)) {
+                break;
+            }
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line == "/exit" || line == "/quit") {
+                break;
+            }
+            if (line.empty()) {
+                continue;
+            }
+            if (!process_turn(line)) {
+                break;
+            }
+        }
+    }
+
+    kv_cache.free_sequence(0);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
+
     std::string model_path;
-    std::string prompt = "Hello mini-infer";
+    std::string prompt;
+    std::string system_prompt = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
     std::string tokens_csv;
     std::string backend_str = "avx2";
     std::string dump_dir;
+    std::string tokenize_text;
+    bool has_tokenize = false;
+    std::string batch_in;
+    std::string batch_out;
+    bool has_tokenize_batch = false;
     bool inspect_only = false;
-    int32_t max_tokens = 16;
+    bool chat_mode = false;
+    int32_t max_tokens = -1;
     SamplerConfig samp_cfg;
 
     for (int i = 1; i < argc; ++i) {
@@ -95,8 +306,19 @@ int main(int argc, char** argv) {
             model_path = argv[++i];
         } else if (arg == "--inspect") {
             inspect_only = true;
+        } else if (arg == "--chat") {
+            chat_mode = true;
+        } else if (arg == "--system" && i + 1 < argc) {
+            system_prompt = argv[++i];
         } else if (arg == "--dump" && i + 1 < argc) {
             dump_dir = argv[++i];
+        } else if (arg == "--tokenize" && i + 1 < argc) {
+            tokenize_text = argv[++i];
+            has_tokenize = true;
+        } else if (arg == "--tokenize-batch" && i + 2 < argc) {
+            batch_in = argv[++i];
+            batch_out = argv[++i];
+            has_tokenize_batch = true;
         } else if (arg == "--prompt" && i + 1 < argc) {
             prompt = argv[++i];
         } else if (arg == "--tokens" && i + 1 < argc) {
@@ -141,10 +363,34 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const bool need_int8 = (backend == BackendType::AVX2_INT8);
+    const bool need_int8 = (backend == BackendType::AVX2_INT8) && !has_tokenize && !has_tokenize_batch;
     auto model = LlamaModel::load_from_minf(model_path, backend, need_int8);
-    const auto& cfg = model->config();
 
+    if (has_tokenize) {
+        const std::vector<int32_t> ids = model->tokenizer().encode(tokenize_text);
+        std::cout << "Tokens (" << ids.size() << "):";
+        for (int32_t id : ids) std::cout << " " << id;
+        std::cout << "\nDecoded: " << model->tokenizer().decode_sequence(ids) << "\n";
+        return 0;
+    }
+
+    if (has_tokenize_batch) {
+        return run_tokenize_batch(model->tokenizer(), batch_in, batch_out);
+    }
+
+    if (max_tokens < 0) {
+        max_tokens = chat_mode ? 64 : 16;
+    }
+
+    if (chat_mode) {
+        return run_chat_mode(*model, system_prompt, prompt, max_tokens, samp_cfg);
+    }
+
+    if (prompt.empty() && tokens_csv.empty()) {
+        prompt = "Hello mini-infer";
+    }
+
+    const auto& cfg = model->config();
     std::vector<int32_t> prompt_tokens = tokens_csv.empty()
         ? model->tokenizer().encode(prompt)
         : parse_token_csv(tokens_csv);

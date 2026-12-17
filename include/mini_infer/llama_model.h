@@ -117,12 +117,26 @@ public:
     std::size_t weight_fp32_bytes() const noexcept;
     std::size_t weight_int8_bytes() const noexcept;
     std::size_t arena_peak_bytes() const noexcept { return arena_.peak_bytes(); }
+    std::size_t arena_capacity_bytes() const noexcept { return arena_.capacity_bytes(); }
+
+    static constexpr int32_t kPrefillChunkSize = 256;
 
 private:
     explicit LlamaModel(const ModelConfig& cfg, BackendType backend);
-    void init_arena(int32_t max_batch_tokens = 256);
+    void init_arena(int32_t max_batch_tokens = kPrefillChunkSize);
     void init_rope_cache();
     void bind_fp32_pointers(const float* base_weights, bool tie_embeddings);
+
+    bool forward_prefill_chunk(
+        int32_t seq_id,
+        const int32_t* tokens,
+        int32_t chunk_len,
+        int32_t start_pos,
+        PagedKVCacheManager& kv_cache,
+        float* logits_out,
+        bool compute_logits,
+        const std::string& dump_dir,
+        bool append_dump);
 
     void linear_vec(float* y, const float* w_fp32, const QuantizedMatrixQ8* w_q8,
                     const float* x, int32_t out_dim, int32_t in_dim);

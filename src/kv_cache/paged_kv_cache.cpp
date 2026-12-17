@@ -300,6 +300,7 @@ void PagedKVCacheManager::paged_attention_decode(
     const int32_t kv_mul = cfg_.kv_mul();
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
 
+    ArenaScope scope(scratch);
     std::vector<float> fallback_scores;
     float* scores = nullptr;
     if (scratch) {

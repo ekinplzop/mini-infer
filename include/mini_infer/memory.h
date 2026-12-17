@@ -59,6 +59,13 @@ public:
     void* alloc_raw(std::size_t bytes, std::size_t alignment = kCacheLineAlign);
     void reset() noexcept;
 
+    std::size_t mark() const noexcept { return offset_; }
+    void restore(std::size_t saved_offset) noexcept {
+        if (saved_offset <= offset_) {
+            offset_ = saved_offset;
+        }
+    }
+
     std::size_t used_bytes() const noexcept { return offset_; }
     std::size_t peak_bytes() const noexcept { return peak_offset_; }
     std::size_t capacity_bytes() const noexcept { return capacity_; }
@@ -68,6 +75,29 @@ private:
     std::size_t capacity_ = 0;
     std::size_t offset_   = 0;
     std::size_t peak_offset_ = 0;
+};
+
+/**
+ * RAII scratchpad guard: restores ArenaAllocator offset on scope exit
+ * while preserving `peak_bytes()` high-water mark.
+ */
+class ArenaScope {
+public:
+    explicit ArenaScope(ArenaAllocator* arena) noexcept
+        : arena_(arena), saved_offset_(arena ? arena->mark() : 0) {}
+
+    ~ArenaScope() {
+        if (arena_) {
+            arena_->restore(saved_offset_);
+        }
+    }
+
+    ArenaScope(const ArenaScope&) = delete;
+    ArenaScope& operator=(const ArenaScope&) = delete;
+
+private:
+    ArenaAllocator* arena_;
+    std::size_t saved_offset_;
 };
 
 } // namespace mini_infer

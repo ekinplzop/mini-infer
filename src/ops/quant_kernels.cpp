@@ -175,6 +175,7 @@ void quantize_vec_q8_0_avx2(const float* x, int32_t dim, int8_t* out_qs, float* 
 }
 
 void gemv_q8_0_naive(float* y, const QuantizedMatrixQ8& W, const float* x, ArenaAllocator* scratch) {
+    ArenaScope scope(scratch);
     const int32_t groups_per_row = W.groups_per_row;
     std::vector<int8_t> fallback_qs;
     std::vector<float>  fallback_sc;
@@ -210,6 +211,7 @@ void gemv_q8_0_naive(float* y, const QuantizedMatrixQ8& W, const float* x, Arena
 }
 
 void gemv_q8_0_avx2(float* y, const QuantizedMatrixQ8& W, const float* x, ArenaAllocator* scratch) {
+    ArenaScope scope(scratch);
     const int32_t groups_per_row = W.groups_per_row;
     std::vector<int8_t> fallback_qs;
     std::vector<float>  fallback_sc;
@@ -255,6 +257,7 @@ void gemv_q8_0_avx2(float* y, const QuantizedMatrixQ8& W, const float* x, ArenaA
 }
 
 void gemm_q8_0_avx2(float* C, const float* A, const QuantizedMatrixQ8& W, int32_t M, ArenaAllocator* scratch) {
+    ArenaScope scope(scratch);
     const int32_t groups_per_row = W.groups_per_row;
     const std::size_t a_qs_total = static_cast<std::size_t>(M) * W.padded_in_dim;
     const std::size_t a_sc_total = static_cast<std::size_t>(M) * groups_per_row;
