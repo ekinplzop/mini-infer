@@ -11,8 +11,8 @@ constexpr int32_t kQ8GroupSize = 32;
 
 /**
  * Symmetric group-wise INT8 (Q8_0) quantized matrix stored row-major.
- * Each row of length `in_dim` is padded to `padded_in_dim` (multiple of 32)
- * and partitioned into `groups_per_row = padded_in_dim / 32` blocks.
+ * Supports either owned aligned buffers (`qs`, `scales`) or zero-copy
+ * mmap views (`qs_view`, `scales_view`).
  * Memory footprint: ~1.125 bytes/weight (3.55x reduction vs FP32).
  */
 struct QuantizedMatrixQ8 {
@@ -23,6 +23,12 @@ struct QuantizedMatrixQ8 {
 
     AlignedPtr<int8_t> qs;
     AlignedPtr<float>  scales;
+
+    const int8_t* qs_view     = nullptr;
+    const float*  scales_view = nullptr;
+
+    const int8_t* qs_data() const noexcept { return qs_view ? qs_view : qs.get(); }
+    const float*  scales_data() const noexcept { return scales_view ? scales_view : scales.get(); }
 
     std::size_t memory_bytes() const noexcept {
         return static_cast<std::size_t>(out_dim) * padded_in_dim * sizeof(int8_t)
@@ -42,8 +48,8 @@ struct QuantizedVectorQ8 {
 };
 
 struct QuantStats {
-    double mse              = 0.0;
-    double cosine_sim       = 0.0;
+    double mse               = 0.0;
+    double cosine_sim        = 0.0;
     double compression_ratio = 0.0;
 };
 
@@ -80,14 +86,38 @@ void swiglu_avx2(float* out, const float* gate, const float* up, int32_t size);
 void gemv_fp32_avx2(float* y, const float* W, const float* x, int32_t out_dim, int32_t in_dim);
 void gemm_fp32_avx2(float* C, const float* A, const float* W, int32_t M, int32_t N, int32_t K);
 
+void gemv_fp32_qkv_avx2(
+    float* q, float* k, float* v,
+    const float* wq, const float* wk, const float* wv,
+    const float* bq, const float* bk, const float* bv,
+    const float* x, int32_t dim, int32_t kv_dim);
+
+void gemv_fp32_gate_up_swiglu_avx2(
+    float* out, const float* w_gate, const float* w_up,
+    const float* x, int32_t hidden_dim, int32_t dim);
+
 // ---------------- Q8_0 INT8 Quantization & Kernels ----------------
 
 QuantizedMatrixQ8 quantize_fp32_to_q8_0(const float* W, int32_t out_dim, int32_t in_dim, QuantStats* stats = nullptr);
 void quantize_vec_q8_0(const float* x, int32_t dim, int8_t* out_qs, float* out_scales);
 void quantize_vec_q8_0_avx2(const float* x, int32_t dim, int8_t* out_qs, float* out_scales);
+void dequantize_row_q8_0(float* out, const QuantizedMatrixQ8& W, int32_t row);
 
 void gemv_q8_0_naive(float* y, const QuantizedMatrixQ8& W, const float* x, ArenaAllocator* scratch = nullptr);
 void gemv_q8_0_avx2(float* y, const QuantizedMatrixQ8& W, const float* x, ArenaAllocator* scratch = nullptr);
 void gemm_q8_0_avx2(float* C, const float* A, const QuantizedMatrixQ8& W, int32_t M, ArenaAllocator* scratch = nullptr);
+
+void gemv_q8_0_qkv_avx2(
+    float* q, float* k, float* v,
+    const QuantizedMatrixQ8& wq, const QuantizedMatrixQ8& wk, const QuantizedMatrixQ8& wv,
+    const float* bq, const float* bk, const float* bv,
+    const float* x, ArenaAllocator* scratch = nullptr);
+
+void gemv_q8_0_gate_up_swiglu_avx2(
+    float* out,
+    const QuantizedMatrixQ8& w_gate,
+    const QuantizedMatrixQ8& w_up,
+    const float* x,
+    ArenaAllocator* scratch = nullptr);
 
 } // namespace mini_infer

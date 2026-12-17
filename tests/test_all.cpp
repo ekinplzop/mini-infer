@@ -4,16 +4,104 @@
 #include "mini_infer/sampler.h"
 #include "mini_infer/scheduler.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <malloc.h>
+#endif
+
+namespace {
+
+std::atomic<bool>        g_track_allocs{false};
+std::atomic<std::size_t> g_heap_alloc_count{0};
+
+} // namespace
+
+#if defined(__GNUC__) || defined(__clang__)
+#define MINI_NOINLINE __attribute__((noinline))
+#else
+#define MINI_NOINLINE
+#endif
+
+MINI_NOINLINE void* operator new(std::size_t sz) {
+    if (g_track_allocs.load(std::memory_order_relaxed)) {
+        g_heap_alloc_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    void* p = std::malloc(sz ? sz : 1);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+MINI_NOINLINE void* operator new[](std::size_t sz) {
+    return ::operator new(sz);
+}
+
+MINI_NOINLINE void operator delete(void* p) noexcept {
+    std::free(p);
+}
+
+MINI_NOINLINE void operator delete(void* p, std::size_t) noexcept {
+    ::operator delete(p);
+}
+
+MINI_NOINLINE void operator delete[](void* p) noexcept {
+    ::operator delete(p);
+}
+
+MINI_NOINLINE void operator delete[](void* p, std::size_t) noexcept {
+    ::operator delete(p);
+}
+
+MINI_NOINLINE void* operator new(std::size_t sz, std::align_val_t al) {
+    if (g_track_allocs.load(std::memory_order_relaxed)) {
+        g_heap_alloc_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    const std::size_t a = std::max<std::size_t>(static_cast<std::size_t>(al), sizeof(void*));
+#ifdef _WIN32
+    void* p = _aligned_malloc(sz ? sz : 1, a);
+#else
+    const std::size_t n = ((sz ? sz : 1) + a - 1) & ~(a - 1);
+    void* p = std::aligned_alloc(a, n);
+#endif
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+MINI_NOINLINE void* operator new[](std::size_t sz, std::align_val_t al) {
+    return ::operator new(sz, al);
+}
+
+MINI_NOINLINE void operator delete(void* p, std::align_val_t) noexcept {
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+
+MINI_NOINLINE void operator delete(void* p, std::size_t, std::align_val_t al) noexcept {
+    ::operator delete(p, al);
+}
+
+MINI_NOINLINE void operator delete[](void* p, std::align_val_t al) noexcept {
+    ::operator delete(p, al);
+}
+
+MINI_NOINLINE void operator delete[](void* p, std::size_t, std::align_val_t al) noexcept {
+    ::operator delete(p, al);
+}
 
 using namespace mini_infer;
 
@@ -632,6 +720,190 @@ void test_streaming_utf8_decoder() {
     std::cout << "  [PASS] test_streaming_utf8_decoder\n";
 }
 
+void test_zero_heap_alloc_decode() {
+    g_tests_run++;
+
+    ModelConfig cfg;
+    cfg.dim = 64;
+    cfg.hidden_dim = 192;
+    cfg.n_layers = 2;
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 2;
+    cfg.vocab_size = 256;
+    cfg.max_seq_len = 256;
+    cfg.kv_block_size = 16;
+
+    auto model = LlamaModel::create_synthetic(cfg, 515, BackendType::AVX2_FP32, true);
+    std::vector<float> logits(cfg.vocab_size);
+    std::vector<int32_t> prompt = {1, 2, 3, 4};
+
+    const SamplerConfig greedy_cfg{0.0f, 40, 0.9f, 42};
+    const SamplerConfig topk_cfg{0.8f, 40, 0.9f, 42};
+
+    for (BackendType bt : {BackendType::AVX2_FP32, BackendType::AVX2_INT8}) {
+        model->set_backend(bt);
+        for (const SamplerConfig& sc : {greedy_cfg, topk_cfg}) {
+            PagedKVCacheManager kv(cfg, 16);
+            kv.allocate_sequence(0);
+            Sampler sampler(sc, cfg.vocab_size);
+
+            CHECK_TRUE(model->forward_prefill(0, prompt, 0, kv, logits.data()), "prefill failed");
+            int32_t tok = sampler.sample(logits.data(), cfg.vocab_size);
+
+            // Warmup 1 decode token so OpenMP thread pool is initialized before tracking
+            CHECK_TRUE(model->forward_token(0, tok, static_cast<int32_t>(prompt.size()), kv, logits.data()),
+                       "warmup decode failed");
+            tok = sampler.sample(logits.data(), cfg.vocab_size);
+
+            g_heap_alloc_count.store(0, std::memory_order_release);
+            g_track_allocs.store(true, std::memory_order_release);
+
+            for (int32_t step = 0; step < 64; ++step) {
+                const int32_t pos = static_cast<int32_t>(prompt.size()) + 1 + step;
+                const bool ok = model->forward_token(0, tok, pos, kv, logits.data());
+                if (!ok) {
+                    g_track_allocs.store(false, std::memory_order_release);
+                    CHECK_TRUE(false, "forward_token failed during zero-alloc loop");
+                }
+                tok = sampler.sample(logits.data(), cfg.vocab_size);
+            }
+
+            g_track_allocs.store(false, std::memory_order_release);
+            const std::size_t allocs = g_heap_alloc_count.load(std::memory_order_acquire);
+            CHECK_TRUE(allocs == 0,
+                       std::string("non-zero heap allocations in decode (")
+                       + backend_name(bt) + ", temp=" + std::to_string(sc.temperature)
+                       + "): count=" + std::to_string(allocs));
+
+            kv.free_sequence(0);
+        }
+    }
+
+    std::cout << "  [PASS] test_zero_heap_alloc_decode (64 steps x 4 configs = 0 heap allocs)\n";
+}
+
+void test_offline_q8_minf_v2() {
+    g_tests_run++;
+
+    const std::filesystem::path tmp_path = std::filesystem::temp_directory_path() / "mini_infer_test_q8_v2.minf";
+    const int32_t dim = 64, hidden = 128, n_layers = 1, n_heads = 4, n_kv_heads = 2, vocab = 64, max_seq = 64;
+    const int32_t kv_dim = n_kv_heads * (dim / n_heads);
+    auto align64 = [](uint64_t x) -> uint64_t { return (x + 63ull) & ~63ull; };
+
+    struct EntryBuild {
+        std::string name;
+        MinfDType dtype;
+        std::vector<int64_t> shape;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<EntryBuild> items;
+
+    auto add_fp32 = [&](const std::string& name, std::vector<int64_t> shape, uint32_t seed, bool ones = false) {
+        std::size_t n = 1;
+        for (auto d : shape) n *= static_cast<std::size_t>(d);
+        std::vector<float> v = ones ? std::vector<float>(n, 1.0f) : random_vec(n, seed, 0.08f);
+        std::vector<uint8_t> raw(n * sizeof(float));
+        std::memcpy(raw.data(), v.data(), raw.size());
+        items.push_back({name, MinfDType::FP32, std::move(shape), std::move(raw)});
+    };
+
+    auto add_q8 = [&](const std::string& name, int32_t out_dim, int32_t in_dim, uint32_t seed) {
+        std::vector<float> fp = random_vec(static_cast<std::size_t>(out_dim) * in_dim, seed, 0.08f);
+        QuantizedMatrixQ8 qm = quantize_fp32_to_q8_0(fp.data(), out_dim, in_dim);
+        const std::size_t qs_bytes = static_cast<std::size_t>(out_dim) * qm.padded_in_dim;
+        const std::size_t sc_off = align64(qs_bytes);
+        const std::size_t sc_bytes = static_cast<std::size_t>(out_dim) * qm.groups_per_row * sizeof(float);
+        std::vector<uint8_t> raw(sc_off + sc_bytes, 0);
+        std::memcpy(raw.data(), qm.qs.get(), qs_bytes);
+        std::memcpy(raw.data() + sc_off, qm.scales.get(), sc_bytes);
+        items.push_back({name, MinfDType::Q8_0, {out_dim, in_dim}, std::move(raw)});
+    };
+
+    add_q8("model.embed_tokens.weight", vocab, dim, 3001);
+    add_fp32("model.layers.0.input_layernorm.weight", {dim}, 3002, true);
+    add_q8("model.layers.0.self_attn.q_proj.weight", dim, dim, 3003);
+    add_q8("model.layers.0.self_attn.k_proj.weight", kv_dim, dim, 3004);
+    add_q8("model.layers.0.self_attn.v_proj.weight", kv_dim, dim, 3005);
+    add_fp32("model.layers.0.self_attn.q_proj.bias", {dim}, 3006);
+    add_fp32("model.layers.0.self_attn.k_proj.bias", {kv_dim}, 3007);
+    add_fp32("model.layers.0.self_attn.v_proj.bias", {kv_dim}, 3008);
+    add_q8("model.layers.0.self_attn.o_proj.weight", dim, dim, 3009);
+    add_fp32("model.layers.0.post_attention_layernorm.weight", {dim}, 3010, true);
+    add_q8("model.layers.0.mlp.gate_proj.weight", hidden, dim, 3011);
+    add_q8("model.layers.0.mlp.up_proj.weight", hidden, dim, 3012);
+    add_q8("model.layers.0.mlp.down_proj.weight", dim, hidden, 3013);
+    add_fp32("model.norm.weight", {dim}, 3014, true);
+
+    uint64_t cur_off = align64(sizeof(MinfHeader) + items.size() * sizeof(MinfTensorEntry));
+    std::vector<MinfTensorEntry> entries(items.size());
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        MinfTensorEntry e{};
+        std::strncpy(e.name, items[i].name.c_str(), sizeof(e.name) - 1);
+        e.dtype = static_cast<uint32_t>(items[i].dtype);
+        e.ndim = static_cast<uint32_t>(items[i].shape.size());
+        for (std::size_t d = 0; d < items[i].shape.size(); ++d) e.shape[d] = items[i].shape[d];
+        e.offset = cur_off;
+        e.nbytes = items[i].bytes.size();
+        e.crc32 = compute_crc32(items[i].bytes.data(), items[i].bytes.size());
+        entries[i] = e;
+        cur_off = align64(cur_off + e.nbytes);
+    }
+
+    MinfHeader hdr{};
+    hdr.magic = kMinfMagic;
+    hdr.version = kMinfVersionV2;
+    hdr.dim = dim;
+    hdr.hidden_dim = hidden;
+    hdr.n_layers = n_layers;
+    hdr.n_heads = n_heads;
+    hdr.n_kv_heads = n_kv_heads;
+    hdr.vocab_size = vocab;
+    hdr.max_seq_len = max_seq;
+    hdr.rms_norm_eps = 1e-6f;
+    hdr.rope_theta = 1000000.0f;
+    hdr.quant_mode = static_cast<uint32_t>(QuantType::Q8_0);
+    hdr.tie_word_embeddings = 1;
+    hdr.flags = kMinfFlagHasQKVBias;
+    hdr.tensor_count = static_cast<uint32_t>(items.size());
+
+    {
+        std::ofstream out(tmp_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        out.write(reinterpret_cast<const char*>(entries.data()), entries.size() * sizeof(MinfTensorEntry));
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const uint64_t pos = static_cast<uint64_t>(out.tellp());
+            if (entries[i].offset > pos) {
+                std::vector<char> zeros(static_cast<std::size_t>(entries[i].offset - pos), 0);
+                out.write(zeros.data(), zeros.size());
+            }
+            out.write(reinterpret_cast<const char*>(items[i].bytes.data()), static_cast<std::streamsize>(items[i].bytes.size()));
+        }
+    }
+
+    MinfInspectReport rep = LlamaModel::inspect_minf_v2(tmp_path.string());
+    CHECK_TRUE(rep.all_valid, "inspect_minf_v2 failed on Q8_0 v2 fixture");
+
+    {
+        auto model = LlamaModel::load_from_minf(tmp_path.string(), BackendType::AVX2_INT8, true);
+        CHECK_TRUE(model->is_q8_only(), "expected q8_only_ == true");
+        PagedKVCacheManager kv1(model->config(), 8), kv2(model->config(), 8);
+        kv1.allocate_sequence(0);
+        kv2.allocate_sequence(0);
+
+        std::vector<int32_t> prompt = {2, 5, 9, 14};
+        std::vector<float> logits_p(vocab), logits_s(vocab);
+        CHECK_TRUE(model->forward_prefill(0, prompt, 0, kv1, logits_p.data()), "offline Q8 prefill failed");
+        for (std::size_t i = 0; i < prompt.size(); ++i) {
+            CHECK_TRUE(model->forward_token(0, prompt[i], static_cast<int32_t>(i), kv2, logits_s.data()), "offline Q8 token failed");
+        }
+        double err = max_abs_diff(logits_p.data(), logits_s.data(), vocab);
+        CHECK_TRUE(err < 1e-4, "offline Q8 prefill vs sequential mismatch: " + std::to_string(err));
+    }
+
+    std::filesystem::remove(tmp_path);
+    std::cout << "  [PASS] test_offline_q8_minf_v2\n";
+}
+
 } // namespace
 
 int main() {
@@ -644,6 +916,8 @@ int main() {
     test_minf_v2_and_qkv_bias();
     test_chunked_prefill_and_arena_scope();
     test_streaming_utf8_decoder();
+    test_zero_heap_alloc_decode();
+    test_offline_q8_minf_v2();
 
     std::cout << "\nSummary: " << (g_tests_run - g_tests_failed) << "/" << g_tests_run << " test suites passed.\n";
     return (g_tests_failed == 0) ? 0 : 1;

@@ -2,273 +2,390 @@
 #include "mini_infer/llama_model.h"
 #include "mini_infer/paged_kv_cache.h"
 #include "mini_infer/sampler.h"
-#include "mini_infer/scheduler.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <omp.h>
 #include <random>
+#include <sstream>
+#include <string>
 #include <vector>
 
 using namespace mini_infer;
 
 namespace {
 
-template <typename Fn>
-double measure_ms(int warmup, int iters, Fn&& fn) {
-    for (int i = 0; i < warmup; ++i) {
-        fn();
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < iters; ++i) {
-        fn();
-    }
-    const auto t1 = std::chrono::steady_clock::now();
-    return std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(iters);
-}
+struct KernelColdRow {
+    std::string name;
+    int32_t out_dim = 0;
+    int32_t in_dim = 0;
+    int32_t pool_count = 0;
+    double fp32_pool_mb = 0.0;
+    double q8_pool_mb = 0.0;
+    double naive_ms = 0.0;
+    double avx2_ms = 0.0;
+    double int8_ms = 0.0;
+    double avx2_gb_s = 0.0;
+    double int8_gb_s = 0.0;
+};
 
-void bench_gemv_kernels() {
-    std::cout << "\n=== [1] Kernel Micro-Benchmarks (GEMV: Decode Linear Projection) ===\n";
-    std::cout << "OpenMP max threads: " << omp_get_max_threads() << "\n";
-    std::cout << std::left
-              << std::setw(18) << "Shape (Out x In)"
-              << std::setw(14) << "Naive (ms)"
-              << std::setw(14) << "AVX2 (ms)"
-              << std::setw(14) << "INT8 Q8 (ms)"
-              << std::setw(14) << "AVX2 Spd"
-              << std::setw(14) << "INT8 Spd"
-              << std::setw(14) << "INT8 BW(GB/s)"
-              << "\n";
-    std::cout << std::string(102, '-') << "\n";
+struct ThreadSweepRow {
+    int32_t threads = 1;
+    double prefill_ms = 0.0;
+    double prefill_tok_s = 0.0;
+    double decode_ms = 0.0;
+    double decode_tok_s = 0.0;
+};
 
-    struct Shape { int32_t out_dim; int32_t in_dim; const char* tag; };
-    std::vector<Shape> shapes = {
-        {896,  896,  "896x896 (Qwen-0.5B)"},
-        {4864, 896,  "4864x896 (Qwen-MLP)"},
-        {2048, 2048, "2048x2048 (Llama-1B)"},
-        {5632, 2048, "5632x2048 (Llama-MLP)"},
-    };
+struct EndToEndRow {
+    std::string backend;
+    std::string model_file;
+    int32_t threads = 1;
+    int32_t prompt_len = 128;
+    int32_t gen_len = 64;
+    double weight_mb = 0.0;
+    double prefill_ms = 0.0;
+    double prefill_tok_s = 0.0;
+    double decode_ms = 0.0;
+    double decode_tok_s = 0.0;
+};
 
-    ArenaAllocator scratch(1024 * 1024);
-    std::mt19937 rng(42);
+KernelColdRow bench_cold_cache_gemv(int32_t threads) {
+    // 24 distinct 2048x2048 matrices:
+    //   FP32 pool = 24 * 16 MB = 384 MB (16x larger than 24 MB L3)
+    //   Q8_0 pool = 24 * 4.5 MB = 108 MB (4.5x larger than 24 MB L3, > 96 MB target)
+    constexpr int32_t kOut = 2048;
+    constexpr int32_t kIn = 2048;
+    constexpr int32_t kPool = 24;
+
+    std::mt19937 rng(2026);
     std::normal_distribution<float> dist(0.0f, 0.25f);
 
-    for (const auto& s : shapes) {
-        const std::size_t w_cnt = static_cast<std::size_t>(s.out_dim) * s.in_dim;
-        auto W = make_aligned_array<float>(w_cnt);
-        auto x = make_aligned_array<float>(s.in_dim);
-        auto y = make_aligned_array<float>(s.out_dim);
-        for (std::size_t i = 0; i < w_cnt; ++i) W[i] = dist(rng);
-        for (int32_t i = 0; i < s.in_dim; ++i) x[i] = dist(rng);
+    std::vector<AlignedPtr<float>> fp32_pool;
+    std::vector<QuantizedMatrixQ8> q8_pool;
+    fp32_pool.reserve(kPool);
+    q8_pool.reserve(kPool);
 
-        QuantizedMatrixQ8 qm = quantize_fp32_to_q8_0(W.get(), s.out_dim, s.in_dim);
-
-        const int iters = (w_cnt > 4000000) ? 40 : 100;
-        const int naive_iters = (w_cnt > 4000000) ? 10 : 25;
-
-        double ms_naive = measure_ms(3, naive_iters, [&]() {
-            gemv_fp32_naive(y.get(), W.get(), x.get(), s.out_dim, s.in_dim);
-        });
-        double ms_avx2 = measure_ms(10, iters, [&]() {
-            gemv_fp32_avx2(y.get(), W.get(), x.get(), s.out_dim, s.in_dim);
-        });
-        double ms_int8 = measure_ms(10, iters, [&]() {
-            scratch.reset();
-            gemv_q8_0_avx2(y.get(), qm, x.get(), &scratch);
-        });
-
-        double int8_gb_s = (static_cast<double>(qm.memory_bytes()) / 1e9) / (ms_int8 / 1000.0);
-
-        std::cout << std::fixed << std::setprecision(3)
-                  << std::setw(18) << (std::to_string(s.out_dim) + "x" + std::to_string(s.in_dim))
-                  << std::setw(14) << ms_naive
-                  << std::setw(14) << ms_avx2
-                  << std::setw(14) << ms_int8
-                  << std::setprecision(2)
-                  << std::setw(14) << (std::to_string(static_cast<int>(std::round(ms_naive / ms_avx2 * 100)) / 100.0).substr(0,5) + "x")
-                  << std::setw(14) << (std::to_string(static_cast<int>(std::round(ms_naive / ms_int8 * 100)) / 100.0).substr(0,5) + "x")
-                  << std::setw(14) << int8_gb_s
-                  << "\n";
-    }
-}
-
-void bench_paged_kv_cache() {
-    std::cout << "\n=== [2] PagedAttention KV Cache Memory Efficiency (100 Concurrent Seqs, max_seq=2048) ===\n";
-    ModelConfig cfg;
-    cfg.dim = 896;
-    cfg.n_layers = 12;
-    cfg.n_heads = 14;
-    cfg.n_kv_heads = 2; // Qwen2.5-0.5B GQA
-    cfg.max_seq_len = 2048;
-    cfg.kv_block_size = 16;
-
-    const int32_t num_seqs = 100;
-    const int32_t shared_prompt_len = 256; // 16 full blocks shared across all requests
-    std::mt19937 rng(2026);
-    std::uniform_int_distribution<int32_t> extra_dist(16, 640);
-
-    std::vector<int32_t> extra_lens(num_seqs);
-    for (int32_t i = 0; i < num_seqs; ++i) {
-        extra_lens[i] = extra_dist(rng);
-    }
-
-    // Mode A: Paged without prefix sharing
-    PagedKVCacheManager kv_paged(cfg, 8192);
-    for (int32_t i = 0; i < num_seqs; ++i) {
-        kv_paged.allocate_sequence(i);
-        const int32_t total = shared_prompt_len + extra_lens[i];
-        for (int32_t t = 0; t < total; ++t) {
-            int32_t blk = -1, off = 0;
-            kv_paged.append_token_slot(i, blk, off);
+    const std::size_t elems = static_cast<std::size_t>(kOut) * kIn;
+    for (int32_t p = 0; p < kPool; ++p) {
+        auto w = make_aligned_array<float>(elems);
+        for (std::size_t i = 0; i < elems; ++i) {
+            w[i] = dist(rng);
         }
+        q8_pool.push_back(quantize_fp32_to_q8_0(w.get(), kOut, kIn));
+        fp32_pool.push_back(std::move(w));
     }
-    KVTelemetry t_paged = kv_paged.telemetry();
 
-    // Mode B: Paged WITH Copy-on-Write Prefix Sharing (shared 256-token system prompt)
-    PagedKVCacheManager kv_shared(cfg, 8192);
-    kv_shared.allocate_sequence(0);
-    for (int32_t t = 0; t < shared_prompt_len; ++t) {
-        int32_t blk = -1, off = 0;
-        kv_shared.append_token_slot(0, blk, off);
+    auto x = make_aligned_array<float>(kIn);
+    auto y = make_aligned_array<float>(kOut);
+    for (int32_t i = 0; i < kIn; ++i) x[i] = dist(rng);
+    ArenaAllocator scratch(1024 * 1024);
+
+    // Warmup once
+    omp_set_num_threads(threads);
+    gemv_fp32_avx2(y.get(), fp32_pool[0].get(), x.get(), kOut, kIn);
+    scratch.reset();
+    gemv_q8_0_avx2(y.get(), q8_pool[0], x.get(), &scratch);
+
+    // Measure Naive scalar on 4 rotations
+    omp_set_num_threads(1);
+    const auto tn0 = std::chrono::steady_clock::now();
+    for (int32_t p = 0; p < 4; ++p) {
+        gemv_fp32_naive(y.get(), fp32_pool[p].get(), x.get(), kOut, kIn);
     }
-    for (int32_t i = 1; i <= num_seqs; ++i) {
-        kv_shared.fork_sequence(0, i);
-        for (int32_t t = 0; t < extra_lens[i - 1]; ++t) {
-            int32_t blk = -1, off = 0;
-            kv_shared.append_token_slot(i, blk, off);
-        }
+    const auto tn1 = std::chrono::steady_clock::now();
+    const double naive_ms = std::chrono::duration<double, std::milli>(tn1 - tn0).count() / 4.0;
+
+    // Measure AVX2 FP32 cold-cache rotating over all 24 matrices (384 MB)
+    omp_set_num_threads(threads);
+    const auto ta0 = std::chrono::steady_clock::now();
+    for (int32_t p = 0; p < kPool; ++p) {
+        gemv_fp32_avx2(y.get(), fp32_pool[p].get(), x.get(), kOut, kIn);
     }
-    kv_shared.free_sequence(0);
-    KVTelemetry t_shared = kv_shared.telemetry();
+    const auto ta1 = std::chrono::steady_clock::now();
+    const double avx2_ms = std::chrono::duration<double, std::milli>(ta1 - ta0).count() / static_cast<double>(kPool);
 
-    const double contig_mb = static_cast<double>(t_paged.contiguous_worst_case_bytes) / (1024.0 * 1024.0);
-    const double paged_mb  = static_cast<double>(t_paged.allocated_bytes) / (1024.0 * 1024.0);
-    const double shared_mb = static_cast<double>(t_shared.allocated_bytes) / (1024.0 * 1024.0);
+    // Measure AVX2 INT8 Q8_0 cold-cache rotating over all 24 matrices (108 MB)
+    const auto tq0 = std::chrono::steady_clock::now();
+    for (int32_t p = 0; p < kPool; ++p) {
+        scratch.reset();
+        gemv_q8_0_avx2(y.get(), q8_pool[p], x.get(), &scratch);
+    }
+    const auto tq1 = std::chrono::steady_clock::now();
+    const double int8_ms = std::chrono::duration<double, std::milli>(tq1 - tq0).count() / static_cast<double>(kPool);
 
-    std::cout << std::fixed << std::setprecision(2)
-              << "Contiguous Pre-Alloc (Worst Case) : " << contig_mb << " MB\n"
-              << "Paged KV Cache (block=16)         : " << paged_mb  << " MB (saving "
-              << ((1.0 - paged_mb / contig_mb) * 100.0) << "%, util=" << (t_paged.memory_utilization * 100.0) << "%)\n"
-              << "Paged + CoW Prefix Sharing (256t) : " << shared_mb << " MB (saving "
-              << ((1.0 - shared_mb / contig_mb) * 100.0) << "%, CoW copies=" << t_shared.cow_copies << ")\n";
+    const double fp32_bytes = static_cast<double>(elems) * sizeof(float);
+    const double q8_bytes = static_cast<double>(q8_pool[0].memory_bytes());
+
+    KernelColdRow row;
+    row.name = "2048x2048x24 (Cold DRAM)";
+    row.out_dim = kOut;
+    row.in_dim = kIn;
+    row.pool_count = kPool;
+    row.fp32_pool_mb = (fp32_bytes * kPool) / (1024.0 * 1024.0);
+    row.q8_pool_mb = (q8_bytes * kPool) / (1024.0 * 1024.0);
+    row.naive_ms = naive_ms;
+    row.avx2_ms = avx2_ms;
+    row.int8_ms = int8_ms;
+    row.avx2_gb_s = (fp32_bytes / 1e9) / (avx2_ms / 1000.0);
+    row.int8_gb_s = (q8_bytes / 1e9) / (int8_ms / 1000.0);
+    return row;
 }
 
-void bench_continuous_batching() {
-    std::cout << "\n=== [3] Continuous Batching vs Static Batching (Mixed Short/Long Workload) ===\n";
-    ModelConfig cfg;
-    cfg.dim = 512;
-    cfg.hidden_dim = 1536;
-    cfg.n_layers = 4;
-    cfg.n_heads = 8;
-    cfg.n_kv_heads = 2;
-    cfg.vocab_size = 2048;
-    cfg.max_seq_len = 256;
-    cfg.kv_block_size = 16;
+EndToEndRow bench_model_once(
+    LlamaModel& model,
+    const std::string& model_file,
+    BackendType bt,
+    int32_t threads,
+    int32_t prompt_len,
+    int32_t gen_len,
+    int32_t runs = 2) {
+    omp_set_num_threads(threads);
+    model.set_backend(bt);
 
-    auto model = LlamaModel::create_synthetic(cfg, 77, BackendType::AVX2_INT8, true);
-    Sampler sampler(SamplerConfig{0.0f, 40, 0.9f, 42});
-
-    // 24 heterogeneous requests: mix of short (4-8 tok) and long (48-64 tok) outputs
-    std::mt19937 rng(99);
-    std::vector<InferenceRequest> workload;
-    for (int32_t i = 0; i < 24; ++i) {
-        InferenceRequest r;
-        r.req_id = i + 1;
-        const int32_t plen = (i % 4 == 0) ? 32 : 12;
-        r.prompt_tokens.assign(plen, (i % 100) + 1);
-        // 75% short requests (6 tokens), 25% long requests (64 tokens) -> severe head-of-line blocking in static batching
-        r.max_new_tokens = (i % 4 == 0) ? 64 : 6;
-        workload.push_back(std::move(r));
+    const auto& cfg = model.config();
+    std::vector<int32_t> prompt(prompt_len);
+    for (int32_t i = 0; i < prompt_len; ++i) {
+        prompt[i] = (i * 37 + 100) % std::min<int32_t>(cfg.vocab_size, 50000);
     }
 
-    const int32_t batch_size = 8;
-    PagedKVCacheManager kv_static(cfg, 512);
-    BatchRunMetrics static_m = run_static_batch_baseline(workload, batch_size, *model, kv_static, sampler);
-
-    PagedKVCacheManager kv_cont(cfg, 512);
-    ContinuousBatchScheduler sched(batch_size);
-    BatchRunMetrics cont_m = sched.run_all(workload, *model, kv_cont, sampler);
-
-    std::cout << std::fixed << std::setprecision(2)
-              << "Static Batching (bs=8)     : " << static_m.elapsed_ms << " ms | "
-              << static_m.throughput_tok_s << " tok/s | avg_TTFT=" << static_m.avg_ttft_ms
-              << " ms | avg_lat=" << static_m.avg_latency_ms << " ms\n"
-              << "Continuous Batching (bs=8) : " << cont_m.elapsed_ms << " ms | "
-              << cont_m.throughput_tok_s << " tok/s | avg_TTFT=" << cont_m.avg_ttft_ms
-              << " ms | avg_lat=" << cont_m.avg_latency_ms << " ms\n"
-              << "Throughput Speedup         : " << (cont_m.throughput_tok_s / static_m.throughput_tok_s)
-              << "x | Avg Latency Reduction: "
-              << ((1.0 - cont_m.avg_latency_ms / static_m.avg_latency_ms) * 100.0) << "%\n";
-}
-
-void bench_end_to_end_llm() {
-    std::cout << "\n=== [4] End-to-End Transformer Decode Benchmark (Qwen2.5-0.5B Width: dim=896, hidden=4864, 12L) ===\n";
-    ModelConfig cfg;
-    cfg.dim = 896;
-    cfg.hidden_dim = 4864;
-    cfg.n_layers = 12;
-    cfg.n_heads = 14;
-    cfg.n_kv_heads = 2;
-    cfg.vocab_size = 8192;
-    cfg.max_seq_len = 256;
-    cfg.kv_block_size = 16;
-
-    auto model = LlamaModel::create_synthetic(cfg, 2027, BackendType::AVX2_FP32, true);
+    const int32_t need_blocks = (prompt_len + gen_len + cfg.kv_block_size - 1) / cfg.kv_block_size + 4;
     std::vector<float> logits(cfg.vocab_size);
-    const std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8};
+    Sampler sampler(SamplerConfig{0.0f, 40, 0.9f, 42}, cfg.vocab_size);
 
-    const double fp32_mb = static_cast<double>(model->weight_fp32_bytes()) / (1024.0 * 1024.0);
-    const double int8_mb = static_cast<double>(model->weight_int8_bytes()) / (1024.0 * 1024.0);
-    std::cout << std::fixed << std::setprecision(2)
-              << "Model Weights: FP32=" << fp32_mb << " MB -> INT8 Q8_0=" << int8_mb
-              << " MB (" << (fp32_mb / int8_mb) << "x memory reduction)\n";
-
-    auto run_backend = [&](BackendType bt, int32_t gen_tokens) -> double {
-        model->set_backend(bt);
-        PagedKVCacheManager kv(cfg, 32);
+    // Warmup run (short)
+    {
+        PagedKVCacheManager kv(cfg, need_blocks);
         kv.allocate_sequence(0);
-        model->forward_prefill(0, prompt, 0, kv, logits.data());
-
-        int32_t tok = 10;
-        // Warmup 2 tokens
-        model->forward_token(0, tok, static_cast<int32_t>(prompt.size()), kv, logits.data());
-        model->forward_token(0, tok, static_cast<int32_t>(prompt.size()) + 1, kv, logits.data());
-
-        const int32_t start_pos = static_cast<int32_t>(prompt.size()) + 2;
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int32_t i = 0; i < gen_tokens; ++i) {
-            model->forward_token(0, tok, start_pos + i, kv, logits.data());
-        }
-        const auto t1 = std::chrono::steady_clock::now();
+        std::vector<int32_t> warm_p = {100, 200, 300, 400};
+        model.forward_prefill(0, warm_p, 0, kv, logits.data());
+        int32_t tok = sampler.sample(logits.data(), cfg.vocab_size);
+        model.forward_token(0, tok, static_cast<int32_t>(warm_p.size()), kv, logits.data());
         kv.free_sequence(0);
-        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        return static_cast<double>(gen_tokens) * 1000.0 / ms;
-    };
+    }
 
-    const double tok_s_naive = run_backend(BackendType::NAIVE_FP32, 6);
-    const double tok_s_avx2  = run_backend(BackendType::AVX2_FP32, 32);
-    const double tok_s_int8  = run_backend(BackendType::AVX2_INT8, 32);
+    double sum_prefill_ms = 0.0;
+    double sum_decode_ms = 0.0;
+    for (int32_t r = 0; r < runs; ++r) {
+        PagedKVCacheManager kv(cfg, need_blocks);
+        kv.allocate_sequence(0);
 
-    std::cout << std::fixed << std::setprecision(2)
-              << "NAIVE_FP32       : " << tok_s_naive << " tok/s (1.00x)\n"
-              << "AVX2_FP32 + OMP  : " << tok_s_avx2  << " tok/s (" << (tok_s_avx2 / tok_s_naive) << "x vs Naive)\n"
-              << "AVX2_INT8 (Q8_0) : " << tok_s_int8  << " tok/s (" << (tok_s_int8 / tok_s_naive) << "x vs Naive, "
-              << (tok_s_int8 / tok_s_avx2) << "x vs AVX2_FP32)\n";
+        const auto t0 = std::chrono::steady_clock::now();
+        model.forward_prefill(0, prompt, 0, kv, logits.data());
+        const auto t1 = std::chrono::steady_clock::now();
+
+        int32_t tok = sampler.sample(logits.data(), cfg.vocab_size);
+        for (int32_t g = 1; g < gen_len; ++g) {
+            model.forward_token(0, tok, prompt_len + g - 1, kv, logits.data());
+            tok = sampler.sample(logits.data(), cfg.vocab_size);
+        }
+        const auto t2 = std::chrono::steady_clock::now();
+
+        sum_prefill_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        sum_decode_ms  += std::chrono::duration<double, std::milli>(t2 - t1).count();
+        kv.free_sequence(0);
+    }
+
+    const double avg_prefill_ms = sum_prefill_ms / runs;
+    const double avg_decode_ms = sum_decode_ms / runs;
+    const double weight_bytes = (bt == BackendType::AVX2_INT8)
+        ? static_cast<double>(model.weight_int8_bytes())
+        : static_cast<double>(model.weight_fp32_bytes());
+
+    EndToEndRow row;
+    row.backend = backend_name(bt);
+    row.model_file = model_file;
+    row.threads = threads;
+    row.prompt_len = prompt_len;
+    row.gen_len = gen_len;
+    row.weight_mb = weight_bytes / (1024.0 * 1024.0);
+    row.prefill_ms = avg_prefill_ms;
+    row.prefill_tok_s = static_cast<double>(prompt_len) * 1000.0 / avg_prefill_ms;
+    row.decode_ms = avg_decode_ms;
+    row.decode_tok_s = static_cast<double>(std::max<int32_t>(1, gen_len - 1)) * 1000.0 / avg_decode_ms;
+    return row;
+}
+
+void write_json_report(
+    const std::string& path,
+    const KernelColdRow& cold_gemv,
+    const std::vector<ThreadSweepRow>& sweep,
+    int32_t best_threads,
+    const std::vector<EndToEndRow>& e2e) {
+    std::filesystem::path p(path);
+    if (p.has_parent_path()) {
+        std::filesystem::create_directories(p.parent_path());
+    }
+    std::ofstream out(path);
+    out << std::fixed << std::setprecision(3);
+    out << "{\n";
+    out << "  \"hardware\": {\n"
+        << "    \"omp_max_threads\": " << omp_get_max_threads() << ",\n"
+        << "    \"best_decode_threads\": " << best_threads << "\n"
+        << "  },\n";
+    out << "  \"cold_cache_gemv\": {\n"
+        << "    \"shape\": \"" << cold_gemv.out_dim << "x" << cold_gemv.in_dim << "\",\n"
+        << "    \"pool_count\": " << cold_gemv.pool_count << ",\n"
+        << "    \"fp32_pool_mb\": " << cold_gemv.fp32_pool_mb << ",\n"
+        << "    \"q8_pool_mb\": " << cold_gemv.q8_pool_mb << ",\n"
+        << "    \"naive_ms\": " << cold_gemv.naive_ms << ",\n"
+        << "    \"avx2_fp32_ms\": " << cold_gemv.avx2_ms << ",\n"
+        << "    \"avx2_int8_ms\": " << cold_gemv.int8_ms << ",\n"
+        << "    \"avx2_fp32_gb_s\": " << cold_gemv.avx2_gb_s << ",\n"
+        << "    \"avx2_int8_gb_s\": " << cold_gemv.int8_gb_s << "\n"
+        << "  },\n";
+    out << "  \"thread_sweep_q8_0\": [\n";
+    for (std::size_t i = 0; i < sweep.size(); ++i) {
+        const auto& s = sweep[i];
+        out << "    {\"threads\": " << s.threads
+            << ", \"prefill_ms\": " << s.prefill_ms
+            << ", \"prefill_tok_s\": " << s.prefill_tok_s
+            << ", \"decode_ms\": " << s.decode_ms
+            << ", \"decode_tok_s\": " << s.decode_tok_s << "}"
+            << (i + 1 < sweep.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+    out << "  \"end_to_end_real_model\": [\n";
+    for (std::size_t i = 0; i < e2e.size(); ++i) {
+        const auto& r = e2e[i];
+        out << "    {\"backend\": \"" << r.backend << "\""
+            << ", \"model\": \"" << r.model_file << "\""
+            << ", \"threads\": " << r.threads
+            << ", \"prompt_len\": " << r.prompt_len
+            << ", \"gen_len\": " << r.gen_len
+            << ", \"weight_mb\": " << r.weight_mb
+            << ", \"prefill_ms\": " << r.prefill_ms
+            << ", \"prefill_tok_s\": " << r.prefill_tok_s
+            << ", \"decode_ms\": " << r.decode_ms
+            << ", \"decode_tok_s\": " << r.decode_tok_s << "}"
+            << (i + 1 < e2e.size() ? "," : "") << "\n";
+    }
+    out << "  ]\n";
+    out << "}\n";
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string fp32_path = "models/qwen2.5-0.5b-instruct-fp32.minf";
+    std::string q8_path   = "models/qwen2.5-0.5b-instruct-q8_0.minf";
+    std::string json_path = "build/bench_phase5.json";
+    int32_t prompt_len = 128;
+    int32_t gen_len = 64;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--fp32-model" && i + 1 < argc) {
+            fp32_path = argv[++i];
+        } else if (arg == "--q8-model" && i + 1 < argc) {
+            q8_path = argv[++i];
+        } else if (arg == "--json" && i + 1 < argc) {
+            json_path = argv[++i];
+        } else if (arg == "--prompt-len" && i + 1 < argc) {
+            prompt_len = std::stoi(argv[++i]);
+        } else if (arg == "--gen-len" && i + 1 < argc) {
+            gen_len = std::stoi(argv[++i]);
+        }
+    }
+
+    if (!std::filesystem::exists(fp32_path) || !std::filesystem::exists(q8_path)) {
+        std::cerr << "Missing real .minf model files:\n  fp32=" << fp32_path
+                  << "\n  q8=" << q8_path << "\n";
+        return 1;
+    }
+
     std::cout << "=====================================================================\n";
-    std::cout << "mini-infer Hardware Benchmark Suite\n";
+    std::cout << "mini-infer Phase 5 Real-Model Cold-Cache Benchmark\n";
     std::cout << "=====================================================================\n";
 
-    bench_gemv_kernels();
-    bench_paged_kv_cache();
-    bench_continuous_batching();
-    bench_end_to_end_llm();
+    std::cout << "\nLoading offline Q8_0 model via mmap: " << q8_path << "\n";
+    auto q8_model = LlamaModel::load_from_minf(q8_path, BackendType::AVX2_INT8, false);
 
+    // 1. P/E core thread sweep on real 24-layer Qwen2.5-0.5B-Instruct (Q8_0)
+    std::cout << "\n=== [1] P/E Core Thread Sweep (Real 24L Qwen2.5-0.5B-Instruct Q8_0, p="
+              << prompt_len << ", n=" << gen_len << ") ===\n";
+    std::vector<int32_t> thread_candidates = {1, 4, 6, 8, 12, 14, 20};
+    std::vector<ThreadSweepRow> sweep;
+    int32_t best_threads = 8;
+    double best_decode_tok_s = -1.0;
+
+    std::cout << std::left << std::setw(10) << "Threads"
+              << std::setw(16) << "Prefill (ms)"
+              << std::setw(16) << "Prefill (tok/s)"
+              << std::setw(16) << "Decode (ms)"
+              << std::setw(16) << "Decode (tok/s)" << "\n"
+              << std::string(74, '-') << "\n";
+
+    for (int32_t t : thread_candidates) {
+        if (t > omp_get_num_procs()) continue;
+        EndToEndRow res = bench_model_once(*q8_model, q8_path, BackendType::AVX2_INT8, t, prompt_len, gen_len, 2);
+        ThreadSweepRow sr{t, res.prefill_ms, res.prefill_tok_s, res.decode_ms, res.decode_tok_s};
+        sweep.push_back(sr);
+        if (res.decode_tok_s > best_decode_tok_s) {
+            best_decode_tok_s = res.decode_tok_s;
+            best_threads = t;
+        }
+        std::cout << std::fixed << std::setprecision(2)
+                  << std::setw(10) << t
+                  << std::setw(16) << res.prefill_ms
+                  << std::setw(16) << res.prefill_tok_s
+                  << std::setw(16) << res.decode_ms
+                  << std::setw(16) << res.decode_tok_s << "\n";
+    }
+    std::cout << "Optimal decode threads on i5-13500HX: " << best_threads
+              << " (" << best_decode_tok_s << " tok/s)\n";
+
+    // 2. Cold-Cache GEMV Bandwidth (>= 96 MB rotating weight pool)
+    std::cout << "\n=== [2] Cold-Cache GEMV DRAM Bandwidth (>= 96 MB Rotating Pool, threads=" << best_threads << ") ===\n";
+    KernelColdRow cold = bench_cold_cache_gemv(best_threads);
+    std::cout << std::fixed << std::setprecision(3)
+              << "Pool: " << cold.pool_count << " x " << cold.out_dim << "x" << cold.in_dim
+              << " (FP32=" << std::setprecision(1) << cold.fp32_pool_mb << " MB, Q8_0=" << cold.q8_pool_mb << " MB)\n"
+              << std::setprecision(3)
+              << "  NAIVE_FP32 (1t)      : " << cold.naive_ms << " ms\n"
+              << "  AVX2_FP32 (" << best_threads << "t)       : " << cold.avx2_ms << " ms | "
+              << std::setprecision(2) << cold.avx2_gb_s << " GB/s (" << (cold.naive_ms / cold.avx2_ms) << "x vs Naive)\n"
+              << std::setprecision(3)
+              << "  AVX2_INT8 Q8_0 (" << best_threads << "t)  : " << cold.int8_ms << " ms | "
+              << std::setprecision(2) << cold.int8_gb_s << " GB/s (" << (cold.naive_ms / cold.int8_ms)
+              << "x vs Naive, " << (cold.avx2_ms / cold.int8_ms) << "x vs AVX2_FP32)\n";
+
+    // 3. End-to-End Real Model Comparison across NAIVE_FP32 / AVX2_FP32 / AVX2_INT8
+    std::cout << "\n=== [3] End-to-End Real 24L Qwen2.5-0.5B-Instruct (p=" << prompt_len << ", n=" << gen_len << ") ===\n";
+    std::cout << "Loading FP32 model via mmap: " << fp32_path << "\n";
+    auto fp32_model = LlamaModel::load_from_minf(fp32_path, BackendType::AVX2_FP32, false);
+
+    std::vector<EndToEndRow> e2e;
+    // Measure NAIVE_FP32 on shorter p=16, n=8 or full? Run full p=128, n=64 (1 run) so apples-to-apples!
+    e2e.push_back(bench_model_once(*fp32_model, fp32_path, BackendType::NAIVE_FP32, 1, prompt_len, gen_len, 1));
+    e2e.push_back(bench_model_once(*fp32_model, fp32_path, BackendType::AVX2_FP32, best_threads, prompt_len, gen_len, 2));
+    e2e.push_back(bench_model_once(*q8_model,   q8_path,   BackendType::AVX2_INT8, best_threads, prompt_len, gen_len, 2));
+
+    std::cout << std::left << std::setw(14) << "Backend"
+              << std::setw(10) << "Threads"
+              << std::setw(14) << "Weight(MB)"
+              << std::setw(16) << "Prefill(tok/s)"
+              << std::setw(16) << "Decode(tok/s)"
+              << std::setw(14) << "Dec Speedup" << "\n"
+              << std::string(84, '-') << "\n";
+
+    const double base_dec = e2e[0].decode_tok_s;
+    for (const auto& r : e2e) {
+        std::cout << std::fixed << std::setprecision(2)
+                  << std::setw(14) << r.backend
+                  << std::setw(10) << r.threads
+                  << std::setw(14) << r.weight_mb
+                  << std::setw(16) << r.prefill_tok_s
+                  << std::setw(16) << r.decode_tok_s
+                  << std::setw(14) << (r.decode_tok_s / base_dec) << "\n";
+    }
+
+    write_json_report(json_path, cold, sweep, best_threads, e2e);
+    std::cout << "\nSaved Phase 5 benchmark JSON to " << json_path << "\n";
     return 0;
 }

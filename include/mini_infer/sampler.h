@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <random>
+#include <utility>
+#include <vector>
 
 namespace mini_infer {
 
@@ -14,14 +16,16 @@ struct SamplerConfig {
 
 class Sampler {
 public:
-    explicit Sampler(SamplerConfig cfg = {});
+    explicit Sampler(SamplerConfig cfg = {}, int32_t reserve_vocab = 0);
 
+    void reserve(int32_t vocab_size);
     int32_t sample(const float* logits, int32_t vocab_size);
     const SamplerConfig& config() const noexcept { return cfg_; }
 
 private:
     SamplerConfig cfg_;
     std::mt19937 rng_;
+    std::vector<std::pair<float, int32_t>> workspace_;
 };
 
 } // namespace mini_infer

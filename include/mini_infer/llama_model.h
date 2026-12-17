@@ -85,6 +85,7 @@ public:
     void set_backend(BackendType backend);
     BackendType backend() const noexcept { return backend_; }
     bool has_int8_weights() const noexcept { return has_q8_; }
+    bool is_q8_only() const noexcept { return q8_only_; }
     void build_int8_weights();
 
     const ModelConfig& config() const noexcept { return cfg_; }
@@ -147,6 +148,7 @@ private:
     BackendType backend_ = BackendType::AVX2_FP32;
     bool tie_embeddings_ = false;
     bool has_q8_         = false;
+    bool q8_only_        = false;
 
     MMapFile mmap_file_;
     AlignedPtr<float> owned_fp32_weights_;
@@ -157,6 +159,7 @@ private:
     const float* lm_head_         = nullptr;
     std::vector<LayerWeightsFP32> layers_fp32_;
 
+    QuantizedMatrixQ8 embed_tokens_q8_;
     std::vector<LayerWeightsQ8> layers_q8_;
     QuantizedMatrixQ8 lm_head_q8_;
 

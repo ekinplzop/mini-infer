@@ -126,7 +126,12 @@ bool PagedKVCacheManager::allocate_sequence(int32_t seq_id) {
     if (has_sequence(seq_id)) {
         return false;
     }
-    seq_tables_.emplace(seq_id, SequenceKVTable{});
+    SequenceKVTable tbl;
+    const int32_t max_blocks = std::min<int32_t>(
+        num_blocks_,
+        (cfg_.max_seq_len + block_size_ - 1) / block_size_);
+    tbl.block_ids.reserve(static_cast<std::size_t>(std::max<int32_t>(1, max_blocks)));
+    seq_tables_.emplace(seq_id, std::move(tbl));
     return true;
 }
 
@@ -136,6 +141,10 @@ bool PagedKVCacheManager::fork_sequence(int32_t src_seq_id, int32_t dst_seq_id) 
         return false;
     }
     SequenceKVTable copy = it->second;
+    const int32_t max_blocks = std::min<int32_t>(
+        num_blocks_,
+        (cfg_.max_seq_len + block_size_ - 1) / block_size_);
+    copy.block_ids.reserve(static_cast<std::size_t>(std::max<int32_t>(1, max_blocks)));
     for (int32_t blk : copy.block_ids) {
         ref_counts_[blk] += 1;
     }

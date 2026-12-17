@@ -2,14 +2,26 @@
 
 #include <algorithm>
 #include <cmath>
-#include <numeric>
-#include <utility>
-#include <vector>
 
 namespace mini_infer {
 
-Sampler::Sampler(SamplerConfig cfg)
-    : cfg_(cfg), rng_(cfg.seed) {}
+Sampler::Sampler(SamplerConfig cfg, int32_t reserve_vocab)
+    : cfg_(cfg), rng_(cfg.seed) {
+    if (reserve_vocab > 0) {
+        reserve(reserve_vocab);
+    }
+}
+
+void Sampler::reserve(int32_t vocab_size) {
+    if (vocab_size <= 0) return;
+    if (cfg_.temperature <= 0.0f) return;
+    const std::size_t needed = (cfg_.top_k > 0 && cfg_.top_k < vocab_size)
+        ? static_cast<std::size_t>(cfg_.top_k)
+        : static_cast<std::size_t>(vocab_size);
+    if (workspace_.capacity() < needed) {
+        workspace_.reserve(needed);
+    }
+}
 
 int32_t Sampler::sample(const float* logits, int32_t vocab_size) {
     if (vocab_size <= 0) {
@@ -27,65 +39,77 @@ int32_t Sampler::sample(const float* logits, int32_t vocab_size) {
         return best_id;
     }
 
-    std::vector<std::pair<float, int32_t>> probs(vocab_size);
-    float max_logit = logits[0];
-    for (int32_t i = 1; i < vocab_size; ++i) {
-        if (logits[i] > max_logit) {
-            max_logit = logits[i];
-        }
-    }
-
-    const float inv_temp = 1.0f / cfg_.temperature;
-    for (int32_t i = 0; i < vocab_size; ++i) {
-        probs[i] = {std::exp((logits[i] - max_logit) * inv_temp), i};
-    }
+    const bool use_topk_heap = (cfg_.top_k > 0 && cfg_.top_k < vocab_size);
+    const auto desc_cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    };
 
     int32_t k = vocab_size;
-    if (cfg_.top_k > 0 && cfg_.top_k < vocab_size) {
+    if (use_topk_heap) {
+        // Maintain a min-heap of size k on raw logits (exp is monotonic) -> avoids O(V) exp() calls!
         k = cfg_.top_k;
-        std::partial_sort(
-            probs.begin(),
-            probs.begin() + k,
-            probs.end(),
-            [](const auto& a, const auto& b) { return a.first > b.first; });
-        probs.resize(k);
+        workspace_.resize(static_cast<std::size_t>(k));
+        for (int32_t i = 0; i < k; ++i) {
+            workspace_[i] = {logits[i], i};
+        }
+        const auto min_heap_cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        };
+        std::make_heap(workspace_.begin(), workspace_.end(), min_heap_cmp);
+        for (int32_t i = k; i < vocab_size; ++i) {
+            if (logits[i] > workspace_[0].first) {
+                std::pop_heap(workspace_.begin(), workspace_.end(), min_heap_cmp);
+                workspace_[k - 1] = {logits[i], i};
+                std::push_heap(workspace_.begin(), workspace_.end(), min_heap_cmp);
+            }
+        }
+        std::sort(workspace_.begin(), workspace_.end(), desc_cmp);
     } else {
-        std::sort(
-            probs.begin(),
-            probs.end(),
-            [](const auto& a, const auto& b) { return a.first > b.first; });
+        workspace_.resize(static_cast<std::size_t>(vocab_size));
+        for (int32_t i = 0; i < vocab_size; ++i) {
+            workspace_[i] = {logits[i], i};
+        }
+        std::sort(workspace_.begin(), workspace_.end(), desc_cmp);
     }
 
+    const float max_logit = workspace_[0].first;
+    const float inv_temp = 1.0f / cfg_.temperature;
+
     double sum = 0.0;
-    for (const auto& p : probs) {
-        sum += static_cast<double>(p.first);
+    for (int32_t i = 0; i < k; ++i) {
+        const float p = std::exp((workspace_[i].first - max_logit) * inv_temp);
+        workspace_[i].first = p;
+        sum += static_cast<double>(p);
     }
     if (sum <= 0.0) {
-        return probs.front().second;
+        return workspace_[0].second;
     }
-    for (auto& p : probs) {
-        p.first = static_cast<float>(static_cast<double>(p.first) / sum);
+    const double inv_sum = 1.0 / sum;
+    for (int32_t i = 0; i < k; ++i) {
+        workspace_[i].first = static_cast<float>(static_cast<double>(workspace_[i].first) * inv_sum);
     }
 
     // Top-P (Nucleus) filtering
+    int32_t active = k;
     if (cfg_.top_p > 0.0f && cfg_.top_p < 1.0f) {
         float cum = 0.0f;
-        std::size_t cutoff = probs.size();
-        for (std::size_t i = 0; i < probs.size(); ++i) {
-            cum += probs[i].first;
+        for (int32_t i = 0; i < k; ++i) {
+            cum += workspace_[i].first;
             if (cum >= cfg_.top_p) {
-                cutoff = i + 1;
+                active = i + 1;
                 break;
             }
         }
-        probs.resize(cutoff);
         float renorm = 0.0f;
-        for (const auto& p : probs) {
-            renorm += p.first;
+        for (int32_t i = 0; i < active; ++i) {
+            renorm += workspace_[i].first;
         }
         if (renorm > 0.0f) {
-            for (auto& p : probs) {
-                p.first /= renorm;
+            const float inv_renorm = 1.0f / renorm;
+            for (int32_t i = 0; i < active; ++i) {
+                workspace_[i].first *= inv_renorm;
             }
         }
     }
@@ -93,13 +117,13 @@ int32_t Sampler::sample(const float* logits, int32_t vocab_size) {
     std::uniform_real_distribution<float> dist(0.0f, 1.0f);
     const float r = dist(rng_);
     float cdf = 0.0f;
-    for (const auto& p : probs) {
-        cdf += p.first;
+    for (int32_t i = 0; i < active; ++i) {
+        cdf += workspace_[i].first;
         if (r <= cdf) {
-            return p.second;
+            return workspace_[i].second;
         }
     }
-    return probs.back().second;
+    return workspace_[active - 1].second;
 }
 
 } // namespace mini_infer

@@ -195,9 +195,7 @@ void swiglu_avx2(float* out, const float* gate, const float* up, int32_t size) {
 void gemv_fp32_avx2(float* y, const float* W, const float* x, int32_t out_dim, int32_t in_dim) {
     const bool use_omp = (static_cast<int64_t>(out_dim) * in_dim) >= 32768;
 
-#pragma omp parallel for schedule(static) if (use_omp)
-    for (int32_t r = 0; r < out_dim; ++r) {
-        const float* row = W + static_cast<std::size_t>(r) * in_dim;
+    auto dot_row = [x, in_dim](const float* row) -> float {
         __m256 acc0 = _mm256_setzero_ps();
         __m256 acc1 = _mm256_setzero_ps();
         __m256 acc2 = _mm256_setzero_ps();
@@ -218,7 +216,140 @@ void gemv_fp32_avx2(float* y, const float* W, const float* x, int32_t out_dim, i
         for (; c < in_dim; ++c) {
             sum += row[c] * x[c];
         }
-        y[r] = sum;
+        return sum;
+    };
+
+    const int32_t pairs = out_dim / 2;
+#pragma omp parallel for schedule(guided) if (use_omp)
+    for (int32_t p = 0; p < pairs; ++p) {
+        const int32_t r = p * 2;
+        const float* row0 = W + static_cast<std::size_t>(r) * in_dim;
+        const float* row1 = row0 + in_dim;
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 b0 = _mm256_setzero_ps();
+        __m256 b1 = _mm256_setzero_ps();
+
+        int32_t c = 0;
+        for (; c + 16 <= in_dim; c += 16) {
+            const __m256 vx0 = _mm256_loadu_ps(x + c);
+            const __m256 vx1 = _mm256_loadu_ps(x + c + 8);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(row0 + c),     vx0, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(row0 + c + 8), vx1, a1);
+            b0 = _mm256_fmadd_ps(_mm256_loadu_ps(row1 + c),     vx0, b0);
+            b1 = _mm256_fmadd_ps(_mm256_loadu_ps(row1 + c + 8), vx1, b1);
+        }
+        a0 = _mm256_add_ps(a0, a1);
+        b0 = _mm256_add_ps(b0, b1);
+        for (; c + 8 <= in_dim; c += 8) {
+            const __m256 vx = _mm256_loadu_ps(x + c);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(row0 + c), vx, a0);
+            b0 = _mm256_fmadd_ps(_mm256_loadu_ps(row1 + c), vx, b0);
+        }
+        float s0 = hsum_avx2(a0);
+        float s1 = hsum_avx2(b0);
+        for (; c < in_dim; ++c) {
+            const float xv = x[c];
+            s0 += row0[c] * xv;
+            s1 += row1[c] * xv;
+        }
+        y[r]     = s0;
+        y[r + 1] = s1;
+    }
+
+    if ((out_dim & 1) != 0) {
+        const int32_t last = out_dim - 1;
+        y[last] = dot_row(W + static_cast<std::size_t>(last) * in_dim);
+    }
+}
+
+void gemv_fp32_qkv_avx2(
+    float* q, float* k, float* v,
+    const float* wq, const float* wk, const float* wv,
+    const float* bq, const float* bk, const float* bv,
+    const float* x, int32_t dim, int32_t kv_dim) {
+    const int32_t total_rows = dim + 2 * kv_dim;
+    const bool use_omp = (static_cast<int64_t>(total_rows) * dim) >= 32768;
+
+#pragma omp parallel for schedule(guided) if (use_omp)
+    for (int32_t idx = 0; idx < total_rows; ++idx) {
+        const float* row = nullptr;
+        float* dst = nullptr;
+        float bias_val = 0.0f;
+        if (idx < dim) {
+            row = wq + static_cast<std::size_t>(idx) * dim;
+            dst = q + idx;
+            if (bq) bias_val = bq[idx];
+        } else if (idx < dim + kv_dim) {
+            const int32_t r = idx - dim;
+            row = wk + static_cast<std::size_t>(r) * dim;
+            dst = k + r;
+            if (bk) bias_val = bk[r];
+        } else {
+            const int32_t r = idx - dim - kv_dim;
+            row = wv + static_cast<std::size_t>(r) * dim;
+            dst = v + r;
+            if (bv) bias_val = bv[r];
+        }
+
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        int32_t c = 0;
+        for (; c + 16 <= dim; c += 16) {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(row + c),     _mm256_loadu_ps(x + c),     acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(row + c + 8), _mm256_loadu_ps(x + c + 8), acc1);
+        }
+        acc0 = _mm256_add_ps(acc0, acc1);
+        for (; c + 8 <= dim; c += 8) {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(row + c), _mm256_loadu_ps(x + c), acc0);
+        }
+        float sum = hsum_avx2(acc0);
+        for (; c < dim; ++c) {
+            sum += row[c] * x[c];
+        }
+        *dst = sum + bias_val;
+    }
+}
+
+void gemv_fp32_gate_up_swiglu_avx2(
+    float* out, const float* w_gate, const float* w_up,
+    const float* x, int32_t hidden_dim, int32_t dim) {
+    const bool use_omp = (static_cast<int64_t>(hidden_dim) * dim) >= 16384;
+
+#pragma omp parallel for schedule(guided) if (use_omp)
+    for (int32_t r = 0; r < hidden_dim; ++r) {
+        const float* rg = w_gate + static_cast<std::size_t>(r) * dim;
+        const float* ru = w_up   + static_cast<std::size_t>(r) * dim;
+        __m256 ag0 = _mm256_setzero_ps();
+        __m256 ag1 = _mm256_setzero_ps();
+        __m256 au0 = _mm256_setzero_ps();
+        __m256 au1 = _mm256_setzero_ps();
+
+        int32_t c = 0;
+        for (; c + 16 <= dim; c += 16) {
+            const __m256 vx0 = _mm256_loadu_ps(x + c);
+            const __m256 vx1 = _mm256_loadu_ps(x + c + 8);
+            ag0 = _mm256_fmadd_ps(_mm256_loadu_ps(rg + c),     vx0, ag0);
+            ag1 = _mm256_fmadd_ps(_mm256_loadu_ps(rg + c + 8), vx1, ag1);
+            au0 = _mm256_fmadd_ps(_mm256_loadu_ps(ru + c),     vx0, au0);
+            au1 = _mm256_fmadd_ps(_mm256_loadu_ps(ru + c + 8), vx1, au1);
+        }
+        ag0 = _mm256_add_ps(ag0, ag1);
+        au0 = _mm256_add_ps(au0, au1);
+        for (; c + 8 <= dim; c += 8) {
+            const __m256 vx = _mm256_loadu_ps(x + c);
+            ag0 = _mm256_fmadd_ps(_mm256_loadu_ps(rg + c), vx, ag0);
+            au0 = _mm256_fmadd_ps(_mm256_loadu_ps(ru + c), vx, au0);
+        }
+        float sg = hsum_avx2(ag0);
+        float su = hsum_avx2(au0);
+        for (; c < dim; ++c) {
+            const float xv = x[c];
+            sg += rg[c] * xv;
+            su += ru[c] * xv;
+        }
+        const float silu = sg / (1.0f + std::exp(-sg));
+        out[r] = silu * su;
     }
 }
 

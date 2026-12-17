@@ -152,3 +152,35 @@ code.todo            INFO   0 TODO/FIXME/stub markers
 docs.progress        PASS   updated 0.0 h ago
 tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 1, deleted test files: 0
 ```
+
+---
+
+## Phase 5 — 单序列性能优化 + 零堆分配铁证 + 真实模型冷缓存基准 & `llama.cpp` 对标
+
+- **完成内容**：
+  1. **Decode 零堆分配重构与证明**：
+     - 重构 [sampler.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/sampler.h) / [sampler.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/engine/sampler.cpp)：预分配 `workspace_`，`top_k > 0` 时利用单调性在原始 logits 上用大小为 `K` 的最小堆筛选 Top-K 后再仅对 `K` 个候选计算 `std::exp()`，彻底消除每步 1.2 MB 堆分配与 15 万次 `exp`。
+     - 在 [paged_kv_cache.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/kv_cache/paged_kv_cache.cpp) `allocate_sequence` / `fork_sequence` 预留 `block_ids` 容量，防止跨越 16-token 物理块时触发扩容。
+     - 在 [test_all.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/tests/test_all.cpp) 重载全局 `operator new` / `new[]` / `delete` 挂载原子计数，`test_zero_heap_alloc_decode` 连续 64 步 decode × 4 种配置（`AVX2_FP32` / `AVX2_INT8` × `temp=0` / `temp=0.8, top_k=40, top_p=0.9`）**堆分配次数严格等于 `0`**。
+  2. **Prefill / Decode 性能攻坚与离线 `Q8_0` `.minf v2`**：
+     - 重构 [quant_kernels.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/ops/quant_kernels.cpp) `gemm_q8_0_avx2`：采用 `4` 行 `M` 寄存器分块 + `64` 列 `N` 条带分片（消除缓存行伪共享与 4x 激活重扫），`M=700` INT8 Prefill 从 `10,289 ms` 降至 **`4,200.84 ms`**。
+     - 新增 `gemv_q8_0_qkv_avx2`、`gemv_q8_0_gate_up_swiglu_avx2` 与 4 行展开 `q8_dot_4rows_avx2`（[llama_model.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/model/llama_model.cpp)），消除同一 `xb` 的重复量化与多余 OpenMP 屏障。
+     - 升级 [export_hf.py](file:///d:/Antigravity%20IDE/Code/mini-infer/tools/export_hf.py) 支持 `--quant q8_0` 离线导出 `models/qwen2.5-0.5b-instruct-q8_0.minf`（`534.19 MB`，`293/293` CRC32 通过），并实现 zero-copy `mmap` 视图加载与单测 `test_offline_q8_minf_v2`（`10/10` 测试套件全部通过）。
+  3. **真实模型冷缓存压测、PPL 门禁与 `llama.cpp` 对标**：
+     - 升级 [bench_engine.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/benchmarks/bench_engine.cpp) 全量基于真实 24 层 `Qwen2.5-0.5B-Instruct` 运行并输出 `build/bench_phase5.json`（移除合成权重基准）。
+     - 新增 `--eval-ppl`（[main.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/cli/main.cpp)）与 [eval_ppl.py](file:///d:/Antigravity%20IDE/Code/mini-infer/tools/eval_ppl.py)，在 `259 tokens` 真实中英文本验证 `Q8_0` vs `FP32` PPL 相对差 **`0.7893%`**（`< 1%`）。
+     - 下载官方 `llama.cpp`（`b13418` win-cpu-x64）与 `qwen2.5-0.5b-instruct-q8_0.gguf` 在本机纯 CPU（`-ngl 0 -p 128 -n 64`）实测对标。
+- **Phase 5 Gate 实测证据**：
+  - `test_zero_heap_alloc_decode`：`64 steps × 4 configs = 0 heap allocs`（`10/10` 单测全过）。
+  - PPL 门禁：`FP32 = 81.633248` vs `Q8_0 = 80.988876`，相对差 **`0.7893% < 1%`**。
+  - 真实 24 层 `Qwen2.5-0.5B-Instruct`（`p=128, n=64`）：
+    - `NAIVE_FP32` (1t, 1884.59 MB)：Prefill `3.54 tok/s`，Decode `2.57 tok/s` (`1.00x`)
+    - `AVX2_FP32` (4t, 1884.59 MB)：Prefill `136.16 tok/s`，Decode `20.24 tok/s` (`7.87x`)
+    - `AVX2_INT8 Q8_0 mmap` (4t, `530.24 MB` / `3.55x` 压缩)：Prefill `231.21 tok/s`（20t 峰值 **`368.52 tok/s`**），Decode `52.01 tok/s`（扫描最优 4t 峰值 **`54.48 tok/s`**，**`20.22x` vs Naive**）。
+  - 冷缓存 GEMV 旋转池（24 × `2048x2048`，FP32 `384 MB` / Q8_0 `108 MB`，4t）：AVX2 FP32 `21.41 GB/s` (`0.783 ms`)，INT8 Q8_0 `10.65 GB/s` (`0.443 ms`，`1.77x` vs AVX2 FP32)。
+  - 同机同口径对比 `llama.cpp` (`b13418` `ggml-cpu-alderlake.dll` `-ngl 0 -p 128 -n 64`)：
+    - `t=1` Decode：`mini-infer 25.38 tok/s` vs `llama.cpp 20.62 tok/s`（**`1.23x`**）；
+    - `t=4` Decode：`mini-infer 54.48 tok/s` vs `llama.cpp 59.66~71.97 tok/s`（**`75.7%~91.3%`**）；
+    - Peak Decode：`mini-infer 54.48 tok/s (t=4)` vs `llama.cpp 89.12 (t=14) ~ 92.65 tok/s (t=12)`（**`58.8%~61.1%`**，高于 ROADMAP 50% 门禁；`llama.cpp` 峰值主要得益于 `AVX-VNNI` `vpdpbusd` 指令集与无屏障常驻自旋线程池）；
+    - `t=20` Prefill：`mini-infer 368.52 tok/s` vs `llama.cpp 423.98~425.03 tok/s`（**`86.7%~86.9%`**）。
+- **下一步**：推进 Phase 6（PagedAttention + Continuous Batching **Batched Decode GEMM** 与并发吞吐曲线 `B=1/2/4/8/16`、贪心输出逐 token 一致性、真实内存利用率与 CoW 前缀共享对比）。

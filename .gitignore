@@ -1,6 +1,7 @@
 build/
 cmake-build-*/
 models/
+third_party/
 tests/golden_hf/
 *.safetensors
 *.exe

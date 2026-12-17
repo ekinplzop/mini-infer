@@ -153,6 +153,7 @@ BatchRunMetrics ContinuousBatchScheduler::run_all(
     LlamaModel& model,
     PagedKVCacheManager& kv_cache,
     Sampler& sampler) {
+    sampler.reserve(model.config().vocab_size);
     waiting_.clear();
     running_.clear();
     finished_.clear();
@@ -215,6 +216,7 @@ BatchRunMetrics run_static_batch_baseline(
     LlamaModel& model,
     PagedKVCacheManager& kv_cache,
     Sampler& sampler) {
+    sampler.reserve(model.config().vocab_size);
     batch_size = std::max<int32_t>(1, batch_size);
     const int32_t vocab_size = model.config().vocab_size;
     std::vector<float> logits(vocab_size);

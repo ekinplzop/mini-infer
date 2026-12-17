@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
 Export a HuggingFace Llama / Qwen2 safetensors model directory to mini-infer .minf v2 format.
-Includes explicit 128-byte tensor directory, 64-byte aligned payloads, IEEE CRC32 checksums,
-QKV biases (for Qwen2), and tokenizer vocab/merges/special_tokens blobs.
+Supports FP32 or offline Q8_0 quantized weights (with FP32 norms & QKV biases),
+explicit 128-byte tensor directory, 64-byte aligned payloads, IEEE CRC32 checksums,
+and tokenizer vocab/merges/special_tokens blobs.
 
 Usage:
   python tools/export_hf.py --hf-dir models/Qwen2.5-0.5B-Instruct --out models/qwen2.5-0.5b-instruct-fp32.minf
+  python tools/export_hf.py --hf-dir models/Qwen2.5-0.5B-Instruct --out models/qwen2.5-0.5b-instruct-q8_0.minf --quant q8_0
 """
 
 import argparse
@@ -20,7 +22,11 @@ FLAG_HAS_QKV_BIAS = 1 << 0
 FLAG_HAS_TOKENIZER_V2 = 1 << 1
 
 DTYPE_FP32 = 0
+DTYPE_Q8_0 = 3
 DTYPE_U8 = 4
+
+QUANT_NONE_FP32 = 0
+QUANT_Q8_0 = 1
 
 
 def align_up_64(n: int) -> int:
@@ -36,7 +42,31 @@ def pack_str_list_blob(items: list[str]) -> bytes:
     return b"".join(parts)
 
 
-def export_hf_model(hf_dir: Path, out_path: Path, manifest_path: Path | None = None):
+def quantize_matrix_q8_0(arr, np):
+    assert arr.ndim == 2
+    out_dim, in_dim = arr.shape
+    padded_in = ((in_dim + 31) // 32) * 32
+    groups = padded_in // 32
+    if padded_in != in_dim:
+        arr_pad = np.zeros((out_dim, padded_in), dtype=np.float32)
+        arr_pad[:, :in_dim] = arr
+    else:
+        arr_pad = np.ascontiguousarray(arr, dtype=np.float32)
+
+    reshaped = arr_pad.reshape(out_dim, groups, 32)
+    max_abs = np.max(np.abs(reshaped), axis=2)
+    scales = (max_abs / 127.0).astype(np.float32)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        inv_scales = np.where(max_abs > 0.0, 127.0 / max_abs, 0.0).astype(np.float32)
+    qs = np.clip(np.rint(reshaped * inv_scales[:, :, None]), -127, 127).astype(np.int8).reshape(out_dim, padded_in)
+
+    qs_bytes = np.ascontiguousarray(qs).tobytes()
+    scales_bytes = np.ascontiguousarray(scales).tobytes()
+    pad_len = align_up_64(len(qs_bytes)) - len(qs_bytes)
+    return qs_bytes + (b"\x00" * pad_len) + scales_bytes
+
+
+def export_hf_model(hf_dir: Path, out_path: Path, quant: str = "fp32", manifest_path: Path | None = None):
     try:
         import numpy as np
         import torch
@@ -74,21 +104,29 @@ def export_hf_model(hf_dir: Path, out_path: Path, manifest_path: Path | None = N
             for key in sf.keys():
                 tensors[key] = sf.get_tensor(key).to(torch.float32).numpy()
 
-    # Collect weight tensors in clean explicit list
     export_items: list[tuple[str, int, tuple[int, ...], bytes]] = []
     has_qkv_bias = False
+    use_q8 = (quant == "q8_0")
 
     def add_fp32_tensor(name: str):
         arr = np.ascontiguousarray(tensors[name], dtype=np.float32)
         export_items.append((name, DTYPE_FP32, tuple(int(d) for d in arr.shape), arr.tobytes()))
 
-    add_fp32_tensor("model.embed_tokens.weight")
+    def add_weight_tensor(name: str):
+        arr = np.ascontiguousarray(tensors[name], dtype=np.float32)
+        if use_q8:
+            payload = quantize_matrix_q8_0(arr, np)
+            export_items.append((name, DTYPE_Q8_0, tuple(int(d) for d in arr.shape), payload))
+        else:
+            export_items.append((name, DTYPE_FP32, tuple(int(d) for d in arr.shape), arr.tobytes()))
+
+    add_weight_tensor("model.embed_tokens.weight")
     for l in range(n_layers):
         p = f"model.layers.{l}"
         add_fp32_tensor(f"{p}.input_layernorm.weight")
-        add_fp32_tensor(f"{p}.self_attn.q_proj.weight")
-        add_fp32_tensor(f"{p}.self_attn.k_proj.weight")
-        add_fp32_tensor(f"{p}.self_attn.v_proj.weight")
+        add_weight_tensor(f"{p}.self_attn.q_proj.weight")
+        add_weight_tensor(f"{p}.self_attn.k_proj.weight")
+        add_weight_tensor(f"{p}.self_attn.v_proj.weight")
         for bname in (
             f"{p}.self_attn.q_proj.bias",
             f"{p}.self_attn.k_proj.bias",
@@ -97,16 +135,15 @@ def export_hf_model(hf_dir: Path, out_path: Path, manifest_path: Path | None = N
             if bname in tensors:
                 has_qkv_bias = True
                 add_fp32_tensor(bname)
-        add_fp32_tensor(f"{p}.self_attn.o_proj.weight")
+        add_weight_tensor(f"{p}.self_attn.o_proj.weight")
         add_fp32_tensor(f"{p}.post_attention_layernorm.weight")
-        add_fp32_tensor(f"{p}.mlp.gate_proj.weight")
-        add_fp32_tensor(f"{p}.mlp.up_proj.weight")
-        add_fp32_tensor(f"{p}.mlp.down_proj.weight")
+        add_weight_tensor(f"{p}.mlp.gate_proj.weight")
+        add_weight_tensor(f"{p}.mlp.up_proj.weight")
+        add_weight_tensor(f"{p}.mlp.down_proj.weight")
     add_fp32_tensor("model.norm.weight")
     if not tie_emb and "lm_head.weight" in tensors:
-        add_fp32_tensor("lm_head.weight")
+        add_weight_tensor("lm_head.weight")
 
-    # Tokenizer blobs from tokenizer.json
     has_tok = 0
     tok_json = hf_dir / "tokenizer.json"
     if tok_json.exists():
@@ -179,6 +216,7 @@ def export_hf_model(hf_dir: Path, out_path: Path, manifest_path: Path | None = N
         })
         cur_offset = align_up_64(cur_offset + nbytes)
 
+    quant_mode = QUANT_Q8_0 if use_q8 else QUANT_NONE_FP32
     header = struct.pack(
         "<IIiiiiiiiffIIIII",
         MAGIC,
@@ -192,7 +230,7 @@ def export_hf_model(hf_dir: Path, out_path: Path, manifest_path: Path | None = N
         max_seq_len,
         rms_norm_eps,
         rope_theta,
-        0,
+        quant_mode,
         tie_emb,
         has_tok,
         flags,
@@ -210,7 +248,6 @@ def export_hf_model(hf_dir: Path, out_path: Path, manifest_path: Path | None = N
             if off > pos:
                 f.write(b"\x00" * (off - pos))
             f.write(raw)
-        # Pad final file size to 64-byte boundary cleanly
         end_pad = align_up_64(f.tell()) - f.tell()
         if end_pad:
             f.write(b"\x00" * end_pad)
@@ -219,6 +256,7 @@ def export_hf_model(hf_dir: Path, out_path: Path, manifest_path: Path | None = N
     if manifest_path is not None:
         manifest = {
             "version": VERSION_V2,
+            "quant": quant,
             "file_size": total_bytes,
             "tensor_count": tensor_count,
             "has_qkv_bias": has_qkv_bias,
@@ -229,7 +267,7 @@ def export_hf_model(hf_dir: Path, out_path: Path, manifest_path: Path | None = N
             json.dump(manifest, mf, indent=2)
 
     print(
-        f"Exported v2 {hf_dir} -> {out_path} "
+        f"Exported v2 ({quant}) {hf_dir} -> {out_path} "
         f"({total_bytes / (1024 * 1024):.2f} MB, tensors={tensor_count}, qkv_bias={has_qkv_bias})"
     )
 
@@ -238,9 +276,10 @@ def main():
     parser = argparse.ArgumentParser(description="Export HF Llama/Qwen2 model to .minf v2")
     parser.add_argument("--hf-dir", required=True, type=Path, help="HuggingFace model directory")
     parser.add_argument("--out", required=True, type=Path, help="Output .minf file path")
+    parser.add_argument("--quant", choices=["fp32", "q8_0"], default="fp32", help="Weight quantization mode")
     parser.add_argument("--manifest", type=Path, default=None, help="Optional JSON manifest for checksum verification")
     args = parser.parse_args()
-    export_hf_model(args.hf_dir, args.out, args.manifest)
+    export_hf_model(args.hf_dir, args.out, args.quant, args.manifest)
 
 
 if __name__ == "__main__":
