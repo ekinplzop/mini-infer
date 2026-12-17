@@ -89,3 +89,25 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 4, d
     - `logits` 相对误差：`2.281e-06`，余弦相似度 `0.9999999`，Top-1 token `104564` 完全一致
   - Greedy 32-token 生成序列：**`32/32` 与 HuggingFace 完全一致**，解码输出：`'计算机是一种能够执行指令的电子设备。<|im_end|>...'`
 - **下一步**：推进 Phase 4（实现 byte-level BPE Tokenizer，包含 GPT-2 byte↔unicode 映射、merges 合并、Qwen2 预切分正则规则，并通过 `tokenizer_cases.py` 1000+ 用例校验）。
+
+### Phase 3 `scripts/audit.ps1` 汇总表
+
+```text
+Check                Status Detail
+-----                ------ ------
+git.history          PASS   5 commits, phase tags: phase-0,phase-2,phase-3
+git.worktree         PASS   clean
+cmake.sources        PASS   13 sources all present
+build.configure      PASS   ok
+build.compile        PASS   ok, 0 warning lines
+tests.unit           PASS   exit 0 (6/6 test suites passed)
+golden.hf            PASS   exit 0, see build\audit\golden.log
+golden.tokenizer     TODO   tools/tokenizer_cases.py not present (Phase 4 gate)
+claims.unverified    PASS   claims consistent with golden status
+bench.synthetic      WARN   2 benchmark sites use synthetic weights
+zero-alloc.static    WARN   37 heap-alloc sites in hot dirs (must be outside decode loop)
+simd.silent-fallback WARN   1 calls to *_naive inside SIMD files
+code.todo            INFO   0 TODO/FIXME/stub markers
+docs.progress        PASS   updated 0.0 h ago
+tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 0, deleted test files: 0
+```
