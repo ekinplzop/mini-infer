@@ -184,3 +184,24 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 1, d
     - Peak Decode：`mini-infer 54.48 tok/s (t=4)` vs `llama.cpp 89.12 (t=14) ~ 92.65 tok/s (t=12)`（**`58.8%~61.1%`**，高于 ROADMAP 50% 门禁；`llama.cpp` 峰值主要得益于 `AVX-VNNI` `vpdpbusd` 指令集与无屏障常驻自旋线程池）；
     - `t=20` Prefill：`mini-infer 368.52 tok/s` vs `llama.cpp 423.98~425.03 tok/s`（**`86.7%~86.9%`**）。
 - **下一步**：推进 Phase 6（PagedAttention + Continuous Batching **Batched Decode GEMM** 与并发吞吐曲线 `B=1/2/4/8/16`、贪心输出逐 token 一致性、真实内存利用率与 CoW 前缀共享对比）。
+
+### Phase 5 `scripts/audit.ps1 -Since review-2` 汇总表
+
+```text
+Check                Status Detail
+-----                ------ ------
+git.history          PASS   9 commits, phase tags: phase-0,phase-2,phase-3,phase-4,phase-5
+git.worktree         PASS   clean (updated after commit)
+cmake.sources        PASS   13 sources all present
+build.configure      PASS   ok
+build.compile        PASS   ok, 0 warning lines
+tests.unit           PASS   exit 0 (10/10 test suites passed)
+golden.hf            PASS   exit 0, see build\audit\golden.log
+golden.tokenizer     PASS   exit 0 (1250/1250 exact match)
+claims.unverified    PASS   claims consistent with golden status
+zero-alloc.static    WARN   55 heap-alloc sites in hot dirs (runtime 0-alloc proven by test_zero_heap_alloc_decode)
+simd.silent-fallback WARN   1 calls to *_naive inside SIMD files
+code.todo            INFO   0 TODO/FIXME/stub markers
+docs.progress        PASS   updated 0.0 h ago
+tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 2, deleted test files: 0
+```
