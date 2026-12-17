@@ -50,5 +50,27 @@ docs.progress        PASS   updated 0.0 h ago
   4. 新增单测 `test_minf_v2_and_qkv_bias`（`6/6` 测试套件全部通过）。
 - **Phase 2 Gate 实测证据**：
   - 导出目标模型（`dim=896, hidden=4864, layers=24, heads=14/2, vocab=151936, tie=1, flags=0x3`）共 `1,980,276,032 bytes`（`293` 个张量，含 QKV bias）。
-  - 执行 `.\build\mini_infer_cli.exe --model models/qwen2.5-0.5b-instruct-fp32.minf --inspect`：`Checksums verified: 293/293`，全部 64B 对齐且 CRC32 一致。
+  - 执行 `.\build\mini_infer_cli.exe --model <exported-v2.minf> --inspect`：`Checksums verified: 293/293`，全部 64B 对齐且 CRC32 一致。
 - **下一步**：执行 Phase 3（编写 `tools/dump_reference.py` 与 `tools/compare_golden.py`，逐层对齐 HF FP32 隐状态与 32-token greedy 输出）。
+
+### Phase 2 `scripts/audit.ps1` 汇总表
+
+```text
+Check                Status Detail
+-----                ------ ------
+git.history          PASS   3 commits, phase tags: phase-0,phase-2
+git.worktree         PASS   clean (updated after commit)
+cmake.sources        PASS   13 sources all present
+build.configure      PASS   ok
+build.compile        PASS   ok, 0 warning lines
+tests.unit           PASS   exit 0 (6/6 test suites passed)
+golden.hf            TODO   tools/compare_golden.py not present (Phase 3 gate)
+golden.tokenizer     TODO   tools/tokenizer_cases.py not present (Phase 4 gate)
+claims.unverified    PASS   claims consistent with golden status
+bench.synthetic      WARN   2 benchmark sites use synthetic weights
+zero-alloc.static    WARN   37 heap-alloc sites in hot dirs (must be outside decode loop)
+simd.silent-fallback WARN   1 calls to *_naive inside SIMD files
+code.todo            INFO   0 TODO/FIXME/stub markers
+docs.progress        PASS   updated 0.0 h ago
+tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 4, deleted test files: 0
+```
