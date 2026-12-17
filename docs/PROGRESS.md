@@ -130,3 +130,25 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 0, d
     - `Streaming parity : 1250/1250 exact match`（100.0%）
   - 2 轮中文 `--chat --backend int8` 实测：Turn 1 生成流畅中文并在 EOS 停止（`kv_len=59`）；Turn 2 增量复用 `59` 个历史 KV token 并准确指代上文回答。
 - **下一步**：推进 Phase 5（消除 decode 热路径及 `Sampler` 堆分配并用重载 `operator new` 计数证明零分配、P/E 核 OpenMP 调优、与 `llama.cpp` 同配置冷缓存对比基准）。
+
+### Phase 4 `scripts/audit.ps1 -Since review-1` 汇总表
+
+```text
+Check                Status Detail
+-----                ------ ------
+git.history          PASS   7 commits, phase tags: phase-0,phase-2,phase-3,phase-4
+git.worktree         PASS   clean (updated after commit)
+cmake.sources        PASS   13 sources all present
+build.configure      PASS   ok
+build.compile        PASS   ok, 0 warning lines
+tests.unit           PASS   exit 0 (8/8 test suites passed)
+golden.hf            PASS   exit 0, see build\audit\golden.log
+golden.tokenizer     PASS   exit 0 (1250/1250 encode/decode/streaming exact match)
+claims.unverified    PASS   claims consistent with golden status
+bench.synthetic      WARN   2 benchmark sites use synthetic weights
+zero-alloc.static    WARN   45 heap-alloc sites in hot dirs (must be outside decode loop)
+simd.silent-fallback WARN   1 calls to *_naive inside SIMD files
+code.todo            INFO   0 TODO/FIXME/stub markers
+docs.progress        PASS   updated 0.0 h ago
+tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 1, deleted test files: 0
+```
