@@ -74,3 +74,18 @@ code.todo            INFO   0 TODO/FIXME/stub markers
 docs.progress        PASS   updated 0.0 h ago
 tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 4, deleted test files: 0
 ```
+
+---
+
+## Phase 3 — 真实模型 FP32 逐层对齐 HuggingFace（Golden Gate）
+
+- **完成内容**：
+  1. 新增 [dump_reference.py](file:///d:/Antigravity%20IDE/Code/mini-infer/tools/dump_reference.py)：加载 `Qwen2.5-0.5B-Instruct`（FP32 CPU），对固定中文对话提示词（16 tokens）导出 `embedding`、`layer_00..23`、`final_norm`、`logits` 以及 32 步 greedy 解码序列。
+  2. 新增 [compare_golden.py](file:///d:/Antigravity%20IDE/Code/mini-infer/tools/compare_golden.py)：自动调用 `mini_infer_cli`（`--backend avx2 --temp 0 --dump`），逐层核验相对误差与 32-token greedy 一致性。
+- **Phase 3 Gate 实测证据**：
+  - 全部 26 个张量（`embedding`、`layer_00..23`、`final_norm`、`logits`）：
+    - 最大 L2 相对误差：`3.838e-06`（远低于门槛 `< 1e-3`）
+    - 最大单元素相对误差：`1.090e-05`（远低于门槛 `< 1e-3`）
+    - `logits` 相对误差：`2.281e-06`，余弦相似度 `0.9999999`，Top-1 token `104564` 完全一致
+  - Greedy 32-token 生成序列：**`32/32` 与 HuggingFace 完全一致**，解码输出：`'计算机是一种能够执行指令的电子设备。<|im_end|>...'`
+- **下一步**：推进 Phase 4（实现 byte-level BPE Tokenizer，包含 GPT-2 byte↔unicode 映射、merges 合并、Qwen2 预切分正则规则，并通过 `tokenizer_cases.py` 1000+ 用例校验）。
