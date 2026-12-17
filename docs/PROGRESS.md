@@ -232,4 +232,26 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 2, d
   - **Gate 2B（Continuous vs Static Batching，12 条短长混合请求，`bs=4`）**：Static `41.12 tok/s` (`avg TTFT = 2083.10 ms`, `120` 步) → Continuous **`60.87 tok/s`** (**`1.48x` 吞吐**, `avg TTFT = 1440.24 ms` / **`1.45x` TTFT 加速**, `65` 步)。
   - **Gate 3（固定 `64 MB` KV 内存池并发容量）**：对比连续预分配 (`max_seq_len=2048` 仅可承载 `1` 条并发)，`PagedKVCacheManager` (`block_size=16`, `170` blocks) 稳定同时服务 **`16` 条并发请求（`16.0x` 容量）**，峰值占 `128/170` 块，物理利用率 `1.0000`（`0` 抢占）。
   - **Gate 4（`180` tokens 公共系统前缀 × 8 请求 Prefix Sharing + CoW）**：输出 **`100%` 一致**；峰值物理块从 `104` 降至 `28`（节省 `88` 块 / **`84.62%` KV 显存节省**，`cow_copies = 8`，物理利用率 `0.9375`），平均 TTFT 从 `4810.01 ms` 降至 **`476.82 ms`（`10.09x` 加速）**。
+- **下一步**：项目核心工程里程碑（Phase 0–6）已全部完成并通过审核门禁。
+
+### Phase 6 `scripts/audit.ps1 -Since review-3` 汇总表
+
+```text
+Check                Status Detail
+-----                ------ ------
+git.history          PASS   11 commits, phase tags: phase-0,phase-2,phase-3,phase-4,phase-5,phase-6
+git.worktree         PASS   clean (updated after commit)
+cmake.sources        PASS   14 sources all present
+build.configure      PASS   ok
+build.compile        PASS   ok, 0 warning lines
+tests.unit           PASS   exit 0 (12/12 test suites passed)
+golden.hf            PASS   exit 0, see build\audit\golden.log
+golden.tokenizer     PASS   exit 0 (1250/1250 exact match)
+claims.unverified    PASS   claims consistent with golden status
+zero-alloc.static    WARN   73 heap-alloc sites in hot dirs (must be outside decode loop)
+simd.silent-fallback WARN   1 calls to *_naive inside SIMD files
+code.todo            INFO   0 TODO/FIXME/stub markers
+docs.progress        PASS   updated 0.0 h ago
+tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 2, deleted test files: 0
+```
 
