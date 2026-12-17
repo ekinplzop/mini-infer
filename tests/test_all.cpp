@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -425,6 +426,131 @@ void test_end_to_end_python_golden() {
     std::cout << "  [PASS] test_end_to_end_python_golden (FP32 max_err < 1e-4, INT8 cos_sim > 0.99 & 100% top-1 match)\n";
 }
 
+void test_minf_v2_and_qkv_bias() {
+    g_tests_run++;
+
+    // 1. Verify rope_apply_cached matches rope_naive
+    {
+        const int32_t n_heads = 6, n_kv_heads = 2, head_dim = 64, pos = 19;
+        const float theta = 1000000.0f;
+        const int32_t half = head_dim / 2;
+        std::vector<float> cos_row(half), sin_row(half);
+        for (int32_t i = 0; i < half; ++i) {
+            const double freq = 1.0 / std::pow(static_cast<double>(theta), static_cast<double>(2 * i) / head_dim);
+            const double angle = static_cast<double>(pos) * freq;
+            cos_row[i] = static_cast<float>(std::cos(angle));
+            sin_row[i] = static_cast<float>(std::sin(angle));
+        }
+        auto q_ref = random_vec(n_heads * head_dim, 1701);
+        auto k_ref = random_vec(n_kv_heads * head_dim, 1702);
+        auto q_chk = q_ref;
+        auto k_chk = k_ref;
+        rope_naive(q_ref.data(), k_ref.data(), n_heads, n_kv_heads, head_dim, pos, theta);
+        rope_apply_cached(q_chk.data(), k_chk.data(), n_heads, n_kv_heads, head_dim, cos_row.data(), sin_row.data());
+        CHECK_TRUE(max_abs_diff(q_ref.data(), q_chk.data(), q_ref.size()) < 1e-5, "rope_apply_cached q mismatch");
+        CHECK_TRUE(max_abs_diff(k_ref.data(), k_chk.data(), k_ref.size()) < 1e-5, "rope_apply_cached k mismatch");
+    }
+
+    // 2. Build a tiny .minf v2 file with QKV bias + tied embeddings + CRC32 tensor directory
+    const std::filesystem::path tmp_path = std::filesystem::temp_directory_path() / "mini_infer_test_v2.minf";
+    const int32_t dim = 64, hidden = 128, n_layers = 1, n_heads = 4, n_kv_heads = 2, vocab = 64, max_seq = 64;
+    const int32_t kv_dim = n_kv_heads * (dim / n_heads);
+
+    struct Spec { std::string name; std::vector<int64_t> shape; std::vector<float> data; };
+    std::vector<Spec> specs;
+    auto add_spec = [&](const std::string& name, std::vector<int64_t> shape, uint32_t seed, bool ones = false) {
+        std::size_t n = 1;
+        for (auto d : shape) n *= static_cast<std::size_t>(d);
+        std::vector<float> v = ones ? std::vector<float>(n, 1.0f) : random_vec(n, seed, 0.08f);
+        specs.push_back({name, std::move(shape), std::move(v)});
+    };
+
+    add_spec("model.embed_tokens.weight", {vocab, dim}, 2001);
+    add_spec("model.layers.0.input_layernorm.weight", {dim}, 2002, true);
+    add_spec("model.layers.0.self_attn.q_proj.weight", {dim, dim}, 2003);
+    add_spec("model.layers.0.self_attn.k_proj.weight", {kv_dim, dim}, 2004);
+    add_spec("model.layers.0.self_attn.v_proj.weight", {kv_dim, dim}, 2005);
+    add_spec("model.layers.0.self_attn.q_proj.bias", {dim}, 2006);
+    add_spec("model.layers.0.self_attn.k_proj.bias", {kv_dim}, 2007);
+    add_spec("model.layers.0.self_attn.v_proj.bias", {kv_dim}, 2008);
+    add_spec("model.layers.0.self_attn.o_proj.weight", {dim, dim}, 2009);
+    add_spec("model.layers.0.post_attention_layernorm.weight", {dim}, 2010, true);
+    add_spec("model.layers.0.mlp.gate_proj.weight", {hidden, dim}, 2011);
+    add_spec("model.layers.0.mlp.up_proj.weight", {hidden, dim}, 2012);
+    add_spec("model.layers.0.mlp.down_proj.weight", {dim, hidden}, 2013);
+    add_spec("model.norm.weight", {dim}, 2014, true);
+
+    auto align64 = [](uint64_t x) -> uint64_t { return (x + 63ull) & ~63ull; };
+    uint64_t cur_off = align64(sizeof(MinfHeader) + specs.size() * sizeof(MinfTensorEntry));
+
+    std::vector<MinfTensorEntry> entries(specs.size());
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        MinfTensorEntry e{};
+        std::strncpy(e.name, specs[i].name.c_str(), sizeof(e.name) - 1);
+        e.dtype = static_cast<uint32_t>(MinfDType::FP32);
+        e.ndim = static_cast<uint32_t>(specs[i].shape.size());
+        for (std::size_t d = 0; d < specs[i].shape.size(); ++d) e.shape[d] = specs[i].shape[d];
+        e.offset = cur_off;
+        e.nbytes = specs[i].data.size() * sizeof(float);
+        e.crc32 = compute_crc32(reinterpret_cast<const uint8_t*>(specs[i].data.data()), static_cast<std::size_t>(e.nbytes));
+        entries[i] = e;
+        cur_off = align64(cur_off + e.nbytes);
+    }
+
+    MinfHeader hdr{};
+    hdr.magic = kMinfMagic;
+    hdr.version = kMinfVersionV2;
+    hdr.dim = dim;
+    hdr.hidden_dim = hidden;
+    hdr.n_layers = n_layers;
+    hdr.n_heads = n_heads;
+    hdr.n_kv_heads = n_kv_heads;
+    hdr.vocab_size = vocab;
+    hdr.max_seq_len = max_seq;
+    hdr.rms_norm_eps = 1e-6f;
+    hdr.rope_theta = 1000000.0f;
+    hdr.tie_word_embeddings = 1;
+    hdr.flags = kMinfFlagHasQKVBias;
+    hdr.tensor_count = static_cast<uint32_t>(specs.size());
+
+    {
+        std::ofstream out(tmp_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        out.write(reinterpret_cast<const char*>(entries.data()), entries.size() * sizeof(MinfTensorEntry));
+        for (std::size_t i = 0; i < specs.size(); ++i) {
+            const uint64_t pos = static_cast<uint64_t>(out.tellp());
+            if (entries[i].offset > pos) {
+                std::vector<char> zeros(static_cast<std::size_t>(entries[i].offset - pos), 0);
+                out.write(zeros.data(), zeros.size());
+            }
+            out.write(reinterpret_cast<const char*>(specs[i].data.data()), static_cast<std::streamsize>(entries[i].nbytes));
+        }
+    }
+
+    MinfInspectReport rep = LlamaModel::inspect_minf_v2(tmp_path.string());
+    CHECK_TRUE(rep.all_valid, "inspect_minf_v2 failed on valid v2 fixture");
+    CHECK_TRUE(rep.tensors.size() == specs.size(), "inspect tensor count mismatch");
+
+    {
+        auto model = LlamaModel::load_from_minf(tmp_path.string(), BackendType::AVX2_FP32, false);
+        PagedKVCacheManager kv1(model->config(), 8), kv2(model->config(), 8);
+        kv1.allocate_sequence(0);
+        kv2.allocate_sequence(0);
+
+        std::vector<int32_t> prompt = {3, 7, 11, 15};
+        std::vector<float> logits_prefill(vocab), logits_seq(vocab);
+        CHECK_TRUE(model->forward_prefill(0, prompt, 0, kv1, logits_prefill.data()), "v2 prefill failed");
+        for (std::size_t i = 0; i < prompt.size(); ++i) {
+            CHECK_TRUE(model->forward_token(0, prompt[i], static_cast<int32_t>(i), kv2, logits_seq.data()), "v2 token failed");
+        }
+        double diff = max_abs_diff(logits_prefill.data(), logits_seq.data(), vocab);
+        CHECK_TRUE(diff < 1e-4, "v2 prefill vs token-by-token mismatch: " + std::to_string(diff));
+    }
+
+    std::filesystem::remove(tmp_path);
+    std::cout << "  [PASS] test_minf_v2_and_qkv_bias\n";
+}
+
 } // namespace
 
 int main() {
@@ -434,6 +560,7 @@ int main() {
     test_paged_kv_cache_and_cow();
     test_scheduler_and_preemption();
     test_end_to_end_python_golden();
+    test_minf_v2_and_qkv_bias();
 
     std::cout << "\nSummary: " << (g_tests_run - g_tests_failed) << "/" << g_tests_run << " test suites passed.\n";
     return (g_tests_failed == 0) ? 0 : 1;

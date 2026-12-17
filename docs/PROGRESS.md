@@ -38,3 +38,17 @@ simd.silent-fallback WARN   1 calls to *_naive inside SIMD files
 code.todo            INFO   0 TODO/FIXME/stub markers
 docs.progress        PASS   updated 0.0 h ago
 ```
+
+---
+
+## Phase 2 — 权重格式 v2（张量目录 + QKV bias + RoPE 缓存）与转换器
+
+- **完成内容**：
+  1. 将 [minf_format.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/minf_format.h) 升级至 `.minf v2`：新增 128 字节 `MinfTensorEntry` 张量目录、64 字节对齐校验及 IEEE CRC32 校验。
+  2. 在 [llama_model.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/model/llama_model.cpp) 实现 v1/v2 双格式兼容加载、按张量名绑定、**`q_proj/k_proj/v_proj` bias** 前向注入（RoPE 之前）、`double` 精度预计算 RoPE `cos/sin` 缓存表（[kernels.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/kernels.h) `rope_apply_cached`），并支持 `--inspect` 与 `--dump`。
+  3. 升级 [export_hf.py](file:///d:/Antigravity%20IDE/Code/mini-infer/tools/export_hf.py) 支持 `bfloat16 -> float32` 转换、导出 `q/k/v bias` 与词表/merges/special_tokens 块及 JSON 清单。
+  4. 新增单测 `test_minf_v2_and_qkv_bias`（`6/6` 测试套件全部通过）。
+- **Phase 2 Gate 实测证据**：
+  - 导出目标模型（`dim=896, hidden=4864, layers=24, heads=14/2, vocab=151936, tie=1, flags=0x3`）共 `1,980,276,032 bytes`（`293` 个张量，含 QKV bias）。
+  - 执行 `.\build\mini_infer_cli.exe --model models/qwen2.5-0.5b-instruct-fp32.minf --inspect`：`Checksums verified: 293/293`，全部 64B 对齐且 CRC32 一致。
+- **下一步**：执行 Phase 3（编写 `tools/dump_reference.py` 与 `tools/compare_golden.py`，逐层对齐 HF FP32 隐状态与 32-token greedy 输出）。

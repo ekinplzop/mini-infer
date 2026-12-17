@@ -125,6 +125,63 @@ void rope_avx2(float* q, float* k, int32_t n_heads, int32_t n_kv_heads, int32_t 
     }
 }
 
+void rope_apply_cached(
+    float* q,
+    float* k,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    const float* cos_row,
+    const float* sin_row) {
+    const int32_t half_dim = head_dim / 2;
+
+    for (int32_t h = 0; h < n_heads; ++h) {
+        float* qh = q + h * head_dim;
+        int32_t i = 0;
+        for (; i + 8 <= half_dim; i += 8) {
+            const __m256 q0 = _mm256_loadu_ps(qh + i);
+            const __m256 q1 = _mm256_loadu_ps(qh + i + half_dim);
+            const __m256 c  = _mm256_loadu_ps(cos_row + i);
+            const __m256 s  = _mm256_loadu_ps(sin_row + i);
+            const __m256 out0 = _mm256_fmsub_ps(q0, c, _mm256_mul_ps(q1, s));
+            const __m256 out1 = _mm256_fmadd_ps(q0, s, _mm256_mul_ps(q1, c));
+            _mm256_storeu_ps(qh + i, out0);
+            _mm256_storeu_ps(qh + i + half_dim, out1);
+        }
+        for (; i < half_dim; ++i) {
+            const float q0 = qh[i];
+            const float q1 = qh[i + half_dim];
+            const float c = cos_row[i];
+            const float s = sin_row[i];
+            qh[i]            = q0 * c - q1 * s;
+            qh[i + half_dim] = q0 * s + q1 * c;
+        }
+    }
+
+    for (int32_t h = 0; h < n_kv_heads; ++h) {
+        float* kh = k + h * head_dim;
+        int32_t i = 0;
+        for (; i + 8 <= half_dim; i += 8) {
+            const __m256 k0 = _mm256_loadu_ps(kh + i);
+            const __m256 k1 = _mm256_loadu_ps(kh + i + half_dim);
+            const __m256 c  = _mm256_loadu_ps(cos_row + i);
+            const __m256 s  = _mm256_loadu_ps(sin_row + i);
+            const __m256 out0 = _mm256_fmsub_ps(k0, c, _mm256_mul_ps(k1, s));
+            const __m256 out1 = _mm256_fmadd_ps(k0, s, _mm256_mul_ps(k1, c));
+            _mm256_storeu_ps(kh + i, out0);
+            _mm256_storeu_ps(kh + i + half_dim, out1);
+        }
+        for (; i < half_dim; ++i) {
+            const float k0 = kh[i];
+            const float k1 = kh[i + half_dim];
+            const float c = cos_row[i];
+            const float s = sin_row[i];
+            kh[i]            = k0 * c - k1 * s;
+            kh[i + half_dim] = k0 * s + k1 * c;
+        }
+    }
+}
+
 void swiglu_avx2(float* out, const float* gate, const float* up, int32_t size) {
     // Fast scalar+vector fused pass; std::exp dominates over simple arithmetic when small,
     // use fast polynomial exp or scalar exp + AVX2 vector multiply.
@@ -167,10 +224,37 @@ void gemv_fp32_avx2(float* y, const float* W, const float* x, int32_t out_dim, i
 
 void gemm_fp32_avx2(float* C, const float* A, const float* W, int32_t M, int32_t N, int32_t K) {
     // C[M, N] = A[M, K] * W[N, K]^T
-    // Process 4 rows of A against 1 row of W at a time (or OpenMP over (m, n)) to reuse W in L1/registers.
+    // When M is small (e.g. prompt prefill M=16..31), parallelize across N so all CPU cores stay busy.
     const bool use_omp = (static_cast<int64_t>(M) * N * K) >= 65536;
-
     const int32_t m_blocks = (M + 3) / 4;
+
+    if (m_blocks < 8) {
+#pragma omp parallel for schedule(static) if (use_omp)
+        for (int32_t n = 0; n < N; ++n) {
+            const float* w = W + static_cast<std::size_t>(n) * K;
+            for (int32_t m = 0; m < M; ++m) {
+                const float* a_row = A + static_cast<std::size_t>(m) * K;
+                __m256 acc0 = _mm256_setzero_ps();
+                __m256 acc1 = _mm256_setzero_ps();
+                int32_t k = 0;
+                for (; k + 16 <= K; k += 16) {
+                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a_row + k),     _mm256_loadu_ps(w + k),     acc0);
+                    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a_row + k + 8), _mm256_loadu_ps(w + k + 8), acc1);
+                }
+                acc0 = _mm256_add_ps(acc0, acc1);
+                for (; k + 8 <= K; k += 8) {
+                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a_row + k), _mm256_loadu_ps(w + k), acc0);
+                }
+                float s = hsum_avx2(acc0);
+                for (; k < K; ++k) {
+                    s += a_row[k] * w[k];
+                }
+                C[static_cast<std::size_t>(m) * N + n] = s;
+            }
+        }
+        return;
+    }
+
 #pragma omp parallel for schedule(static) if (use_omp)
     for (int32_t mb = 0; mb < m_blocks; ++mb) {
         const int32_t m0 = mb * 4;

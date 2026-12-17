@@ -3,9 +3,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace mini_infer {
 
@@ -46,6 +50,22 @@ void vec_add_inplace(float* dst, const float* src, int32_t n) {
     }
 }
 
+void write_bin_file(const std::string& path, const float* data, std::size_t count) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out.is_open()) {
+        throw std::runtime_error("Failed to open dump file: " + path);
+    }
+    out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(count * sizeof(float)));
+}
+
+std::string entry_name_str(const MinfTensorEntry& e) {
+    std::size_t len = 0;
+    while (len < sizeof(e.name) && e.name[len] != '\0') {
+        ++len;
+    }
+    return std::string(e.name, len);
+}
+
 } // namespace
 
 LlamaModel::LlamaModel(const ModelConfig& cfg, BackendType backend)
@@ -54,6 +74,7 @@ LlamaModel::LlamaModel(const ModelConfig& cfg, BackendType backend)
       tokenizer_(cfg.vocab_size),
       arena_(0) {
     init_arena(std::min<int32_t>(cfg.max_seq_len, 512));
+    init_rope_cache();
 }
 
 void LlamaModel::init_arena(int32_t max_batch_tokens) {
@@ -62,15 +83,39 @@ void LlamaModel::init_arena(int32_t max_batch_tokens) {
     const std::size_t kv_dim = static_cast<std::size_t>(cfg_.kv_dim());
     const std::size_t hidden = static_cast<std::size_t>(cfg_.hidden_dim);
     const std::size_t q8_pad = static_cast<std::size_t>(std::max(dim, hidden) + 64);
+    const std::size_t max_seq = static_cast<std::size_t>(std::min<int32_t>(std::max<int32_t>(cfg_.max_seq_len, 512), 4096));
 
-    const std::size_t max_seq = static_cast<std::size_t>(std::max<int32_t>(cfg_.max_seq_len, 512));
-    // Generous scratchpad budget covering prefill activations, QKV, FFN, attention scores, and Q8 activation scratch
     const std::size_t bytes =
         (max_m * (5 * dim + 2 * kv_dim + 2 * hidden) + max_seq + 8192) * sizeof(float)
         + max_m * q8_pad * sizeof(int8_t)
         + max_m * (q8_pad / kQ8GroupSize + 16) * sizeof(float)
         + 64 * 1024;
     arena_ = ArenaAllocator(bytes);
+}
+
+void LlamaModel::init_rope_cache() {
+    const int32_t half_dim = cfg_.head_dim() / 2;
+    const int32_t max_pos = std::max<int32_t>(1, cfg_.max_seq_len);
+    rope_cos_.resize(static_cast<std::size_t>(max_pos) * half_dim);
+    rope_sin_.resize(static_cast<std::size_t>(max_pos) * half_dim);
+
+    const double theta = static_cast<double>(cfg_.rope_theta);
+    const double d_head = static_cast<double>(cfg_.head_dim());
+    std::vector<double> inv_freq(half_dim);
+    for (int32_t i = 0; i < half_dim; ++i) {
+        inv_freq[i] = 1.0 / std::pow(theta, static_cast<double>(2 * i) / d_head);
+    }
+
+    for (int32_t pos = 0; pos < max_pos; ++pos) {
+        float* c_row = rope_cos_.data() + static_cast<std::size_t>(pos) * half_dim;
+        float* s_row = rope_sin_.data() + static_cast<std::size_t>(pos) * half_dim;
+        const double d_pos = static_cast<double>(pos);
+        for (int32_t i = 0; i < half_dim; ++i) {
+            const double angle = d_pos * inv_freq[i];
+            c_row[i] = static_cast<float>(std::cos(angle));
+            s_row[i] = static_cast<float>(std::sin(angle));
+        }
+    }
 }
 
 void LlamaModel::bind_fp32_pointers(const float* ptr, bool tie_embeddings) {
@@ -90,6 +135,9 @@ void LlamaModel::bind_fp32_pointers(const float* ptr, bool tie_embeddings) {
         lw.wq        = ptr; ptr += dim * dim;
         lw.wk        = ptr; ptr += kv_dim * dim;
         lw.wv        = ptr; ptr += kv_dim * dim;
+        lw.bq        = nullptr;
+        lw.bk        = nullptr;
+        lw.bv        = nullptr;
         lw.wo        = ptr; ptr += dim * dim;
         lw.ffn_norm  = ptr; ptr += dim;
         lw.w_gate    = ptr; ptr += hidden * dim;
@@ -106,6 +154,61 @@ void LlamaModel::bind_fp32_pointers(const float* ptr, bool tie_embeddings) {
     total_fp32_floats_ = compute_total_fp32_floats(cfg_, tie_embeddings);
 }
 
+MinfInspectReport LlamaModel::inspect_minf_v2(const std::string& path) {
+    MMapFile mm(path);
+    if (mm.size() < sizeof(MinfHeader)) {
+        throw std::runtime_error("Invalid .minf file (too small): " + path);
+    }
+
+    MinfInspectReport report;
+    report.file_size_bytes = mm.size();
+    std::memcpy(&report.header, mm.data(), sizeof(MinfHeader));
+    if (report.header.magic != kMinfMagic || report.header.version != kMinfVersionV2) {
+        throw std::runtime_error("inspect_minf_v2 requires .minf version 2: " + path);
+    }
+
+    const std::size_t dir_bytes = static_cast<std::size_t>(report.header.tensor_count) * sizeof(MinfTensorEntry);
+    if (sizeof(MinfHeader) + dir_bytes > mm.size()) {
+        throw std::runtime_error("Corrupted .minf v2 directory bounds");
+    }
+
+    const auto* entries = reinterpret_cast<const MinfTensorEntry*>(mm.data() + sizeof(MinfHeader));
+    report.tensors.reserve(report.header.tensor_count);
+    report.all_valid = true;
+
+    for (uint32_t i = 0; i < report.header.tensor_count; ++i) {
+        const MinfTensorEntry& e = entries[i];
+        TensorInspectInfo info;
+        info.name = entry_name_str(e);
+        info.dtype = static_cast<MinfDType>(e.dtype);
+        for (uint32_t d = 0; d < std::min<uint32_t>(e.ndim, 4); ++d) {
+            info.shape.push_back(e.shape[d]);
+        }
+        info.offset = e.offset;
+        info.nbytes = e.nbytes;
+        info.crc32_header = e.crc32;
+        info.aligned_64 = ((e.offset % 64) == 0);
+
+        if (e.offset > mm.size() || e.nbytes > mm.size() - e.offset) {
+            info.crc_ok = false;
+            report.all_valid = false;
+        } else {
+            info.crc32_computed = compute_crc32(mm.data() + e.offset, static_cast<std::size_t>(e.nbytes));
+            info.crc_ok = (info.crc32_computed == info.crc32_header);
+            if (!info.crc_ok || !info.aligned_64) {
+                report.all_valid = false;
+            }
+            const uint64_t end_off = e.offset + e.nbytes;
+            if (end_off > report.payload_end_bytes) {
+                report.payload_end_bytes = end_off;
+            }
+        }
+        report.tensors.push_back(std::move(info));
+    }
+
+    return report;
+}
+
 std::unique_ptr<LlamaModel> LlamaModel::load_from_minf(
     const std::string& path,
     BackendType backend,
@@ -117,8 +220,8 @@ std::unique_ptr<LlamaModel> LlamaModel::load_from_minf(
 
     MinfHeader hdr{};
     std::memcpy(&hdr, mm.data(), sizeof(MinfHeader));
-    if (hdr.magic != kMinfMagic || hdr.version != kMinfVersion) {
-        throw std::runtime_error("Invalid .minf magic or version: " + path);
+    if (hdr.magic != kMinfMagic || (hdr.version != kMinfVersion && hdr.version != kMinfVersionV2)) {
+        throw std::runtime_error("Invalid .minf magic or unsupported version: " + path);
     }
 
     ModelConfig cfg;
@@ -134,38 +237,140 @@ std::unique_ptr<LlamaModel> LlamaModel::load_from_minf(
 
     auto model = std::unique_ptr<LlamaModel>(new LlamaModel(cfg, backend));
     model->mmap_file_ = std::move(mm);
-
-    std::size_t offset = sizeof(MinfHeader);
     const uint8_t* base = model->mmap_file_.data();
 
-    if (hdr.has_vocab) {
-        std::vector<std::string> vocab;
-        vocab.reserve(cfg.vocab_size);
-        for (int32_t i = 0; i < cfg.vocab_size; ++i) {
-            if (offset + sizeof(uint32_t) > model->mmap_file_.size()) {
-                throw std::runtime_error("Corrupted vocab header in .minf");
+    if (hdr.version == kMinfVersion) {
+        std::size_t offset = sizeof(MinfHeader);
+        if (hdr.has_vocab) {
+            std::vector<std::string> vocab;
+            vocab.reserve(cfg.vocab_size);
+            for (int32_t i = 0; i < cfg.vocab_size; ++i) {
+                if (offset + sizeof(uint32_t) > model->mmap_file_.size()) {
+                    throw std::runtime_error("Corrupted vocab header in .minf");
+                }
+                uint32_t len = 0;
+                std::memcpy(&len, base + offset, sizeof(uint32_t));
+                offset += sizeof(uint32_t);
+                if (offset + len > model->mmap_file_.size()) {
+                    throw std::runtime_error("Corrupted vocab token payload in .minf");
+                }
+                vocab.emplace_back(reinterpret_cast<const char*>(base + offset), len);
+                offset += len;
             }
-            uint32_t len = 0;
-            std::memcpy(&len, base + offset, sizeof(uint32_t));
-            offset += sizeof(uint32_t);
-            if (offset + len > model->mmap_file_.size()) {
-                throw std::runtime_error("Corrupted vocab token payload in .minf");
-            }
-            vocab.emplace_back(reinterpret_cast<const char*>(base + offset), len);
-            offset += len;
+            model->tokenizer_.load_vocab(std::move(vocab));
+            offset = align_up_64(offset);
         }
-        model->tokenizer_.load_vocab(std::move(vocab));
-        offset = align_up_64(offset);
-    }
 
-    const bool tie = (hdr.tie_word_embeddings != 0);
-    const std::size_t needed_bytes = compute_total_fp32_floats(cfg, tie) * sizeof(float);
-    if (offset + needed_bytes > model->mmap_file_.size()) {
-        throw std::runtime_error("Truncated weight payload in .minf file: " + path);
-    }
+        const bool tie = (hdr.tie_word_embeddings != 0);
+        const std::size_t needed_bytes = compute_total_fp32_floats(cfg, tie) * sizeof(float);
+        if (offset + needed_bytes > model->mmap_file_.size()) {
+            throw std::runtime_error("Truncated weight payload in .minf file: " + path);
+        }
 
-    const float* weights_ptr = reinterpret_cast<const float*>(base + offset);
-    model->bind_fp32_pointers(weights_ptr, tie);
+        const float* weights_ptr = reinterpret_cast<const float*>(base + offset);
+        model->bind_fp32_pointers(weights_ptr, tie);
+    } else {
+        // v2: explicit tensor directory
+        const std::size_t dir_bytes = static_cast<std::size_t>(hdr.tensor_count) * sizeof(MinfTensorEntry);
+        if (sizeof(MinfHeader) + dir_bytes > model->mmap_file_.size()) {
+            throw std::runtime_error("Truncated .minf v2 tensor directory: " + path);
+        }
+        const auto* entries = reinterpret_cast<const MinfTensorEntry*>(base + sizeof(MinfHeader));
+        std::unordered_map<std::string, const MinfTensorEntry*> dir;
+        dir.reserve(hdr.tensor_count);
+        for (uint32_t i = 0; i < hdr.tensor_count; ++i) {
+            const MinfTensorEntry& e = entries[i];
+            if ((e.offset % 64) != 0 || e.offset > model->mmap_file_.size() || e.nbytes > model->mmap_file_.size() - e.offset) {
+                throw std::runtime_error("Invalid tensor bounds/alignment in .minf v2: " + entry_name_str(e));
+            }
+            dir[entry_name_str(e)] = &e;
+        }
+
+        auto get_fp32 = [&](const std::string& name, std::size_t expected_floats, bool required = true) -> const float* {
+            auto it = dir.find(name);
+            if (it == dir.end()) {
+                if (required) {
+                    throw std::runtime_error("Missing required tensor in .minf v2: " + name);
+                }
+                return nullptr;
+            }
+            const MinfTensorEntry* e = it->second;
+            if (e->dtype != static_cast<uint32_t>(MinfDType::FP32)) {
+                throw std::runtime_error("Expected FP32 tensor for " + name);
+            }
+            if (e->nbytes != expected_floats * sizeof(float)) {
+                throw std::runtime_error("Unexpected byte size for tensor " + name);
+            }
+            return reinterpret_cast<const float*>(base + e->offset);
+        };
+
+        const std::size_t dim = static_cast<std::size_t>(cfg.dim);
+        const std::size_t kv_dim = static_cast<std::size_t>(cfg.kv_dim());
+        const std::size_t hidden = static_cast<std::size_t>(cfg.hidden_dim);
+        const std::size_t vocab = static_cast<std::size_t>(cfg.vocab_size);
+
+        model->tie_embeddings_ = (hdr.tie_word_embeddings != 0);
+        model->token_embedding_ = get_fp32("model.embed_tokens.weight", vocab * dim);
+        std::size_t float_count = vocab * dim;
+
+        model->layers_fp32_.resize(cfg.n_layers);
+        for (int32_t l = 0; l < cfg.n_layers; ++l) {
+            const std::string p = "model.layers." + std::to_string(l);
+            auto& lw = model->layers_fp32_[l];
+            lw.attn_norm = get_fp32(p + ".input_layernorm.weight", dim);
+            lw.wq        = get_fp32(p + ".self_attn.q_proj.weight", dim * dim);
+            lw.wk        = get_fp32(p + ".self_attn.k_proj.weight", kv_dim * dim);
+            lw.wv        = get_fp32(p + ".self_attn.v_proj.weight", kv_dim * dim);
+            lw.bq        = get_fp32(p + ".self_attn.q_proj.bias", dim, false);
+            lw.bk        = get_fp32(p + ".self_attn.k_proj.bias", kv_dim, false);
+            lw.bv        = get_fp32(p + ".self_attn.v_proj.bias", kv_dim, false);
+            lw.wo        = get_fp32(p + ".self_attn.o_proj.weight", dim * dim);
+            lw.ffn_norm  = get_fp32(p + ".post_attention_layernorm.weight", dim);
+            lw.w_gate    = get_fp32(p + ".mlp.gate_proj.weight", hidden * dim);
+            lw.w_up      = get_fp32(p + ".mlp.up_proj.weight", hidden * dim);
+            lw.w_down    = get_fp32(p + ".mlp.down_proj.weight", dim * hidden);
+
+            float_count += dim + dim * dim + 2 * kv_dim * dim + dim * dim + dim + 2 * hidden * dim + dim * hidden;
+            if (lw.bq) float_count += dim;
+            if (lw.bk) float_count += kv_dim;
+            if (lw.bv) float_count += kv_dim;
+        }
+
+        model->final_norm_ = get_fp32("model.norm.weight", dim);
+        float_count += dim;
+        if (model->tie_embeddings_) {
+            model->lm_head_ = model->token_embedding_;
+        } else {
+            model->lm_head_ = get_fp32("lm_head.weight", vocab * dim);
+            float_count += vocab * dim;
+        }
+        model->total_fp32_floats_ = float_count;
+
+        // Load optional tokenizer.vocab blob for readable decoding
+        auto tv_it = dir.find("tokenizer.vocab");
+        if (tv_it != dir.end()) {
+            const uint8_t* tv = base + tv_it->second->offset;
+            const std::size_t tv_sz = static_cast<std::size_t>(tv_it->second->nbytes);
+            if (tv_sz >= sizeof(uint32_t)) {
+                uint32_t count = 0;
+                std::memcpy(&count, tv, sizeof(uint32_t));
+                std::size_t off = sizeof(uint32_t);
+                std::vector<std::string> vocab_strs;
+                vocab_strs.reserve(count);
+                for (uint32_t i = 0; i < count && off + sizeof(uint32_t) <= tv_sz; ++i) {
+                    uint32_t slen = 0;
+                    std::memcpy(&slen, tv + off, sizeof(uint32_t));
+                    off += sizeof(uint32_t);
+                    if (off + slen > tv_sz) break;
+                    vocab_strs.emplace_back(reinterpret_cast<const char*>(tv + off), slen);
+                    off += slen;
+                }
+                if (static_cast<int32_t>(vocab_strs.size()) == cfg.vocab_size) {
+                    model->tokenizer_.load_vocab(std::move(vocab_strs));
+                }
+            }
+        }
+    }
 
     if (build_int8 || backend == BackendType::AVX2_INT8) {
         model->build_int8_weights();
@@ -190,7 +395,6 @@ std::unique_ptr<LlamaModel> LlamaModel::create_synthetic(
     }
 
     model->bind_fp32_pointers(dst, false);
-    // Initialize norm weights to ~1.0 so residual activations remain well-scaled
     for (int32_t l = 0; l < cfg.n_layers; ++l) {
         auto& lw = model->layers_fp32_[l];
         std::fill_n(const_cast<float*>(lw.attn_norm), cfg.dim, 1.0f);
@@ -282,7 +486,7 @@ bool LlamaModel::forward_token(
     int32_t pos,
     PagedKVCacheManager& kv_cache,
     float* logits_out) {
-    if (token < 0 || token >= cfg_.vocab_size) {
+    if (token < 0 || token >= cfg_.vocab_size || pos < 0 || pos >= cfg_.max_seq_len) {
         return false;
     }
     int32_t phys_blk = -1;
@@ -295,7 +499,11 @@ bool LlamaModel::forward_token(
     const int32_t dim = cfg_.dim;
     const int32_t kv_dim = cfg_.kv_dim();
     const int32_t hidden = cfg_.hidden_dim;
+    const int32_t half_dim = cfg_.head_dim() / 2;
     const bool use_avx2 = (backend_ != BackendType::NAIVE_FP32);
+
+    const float* cos_row = rope_cos_.data() + static_cast<std::size_t>(pos) * half_dim;
+    const float* sin_row = rope_sin_.data() + static_cast<std::size_t>(pos) * half_dim;
 
     float* x        = arena_.alloc_aligned<float>(dim);
     float* xb       = arena_.alloc_aligned<float>(dim);
@@ -323,16 +531,15 @@ bool LlamaModel::forward_token(
         linear_vec(k, fp.wk, q8 ? &q8->wk : nullptr, xb, kv_dim, dim);
         linear_vec(v, fp.wv, q8 ? &q8->wv : nullptr, xb, kv_dim, dim);
 
-        if (use_avx2) {
-            rope_avx2(q, k, cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim(), pos, cfg_.rope_theta);
-        } else {
-            rope_naive(q, k, cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim(), pos, cfg_.rope_theta);
-        }
+        if (fp.bq) vec_add_inplace(q, fp.bq, dim);
+        if (fp.bk) vec_add_inplace(k, fp.bk, kv_dim);
+        if (fp.bv) vec_add_inplace(v, fp.bv, kv_dim);
+
+        rope_apply_cached(q, k, cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim(), cos_row, sin_row);
 
         kv_cache.write_kv(l, phys_blk, offset, k, v);
         kv_cache.paged_attention_decode(seq_id, l, q, attn_out, use_avx2, &arena_);
 
-        // Reuse xb as o_proj buffer
         linear_vec(xb, fp.wo, q8 ? &q8->wo : nullptr, attn_out, dim, dim);
         vec_add_inplace(x, xb, dim);
 
@@ -370,15 +577,21 @@ bool LlamaModel::forward_prefill(
     const std::vector<int32_t>& tokens,
     int32_t start_pos,
     PagedKVCacheManager& kv_cache,
-    float* logits_out) {
+    float* logits_out,
+    const std::string& dump_dir) {
     if (tokens.empty()) {
         return false;
     }
-    if (tokens.size() == 1) {
+    const bool do_dump = !dump_dir.empty();
+    if (tokens.size() == 1 && !do_dump) {
         return forward_token(seq_id, tokens[0], start_pos, kv_cache, logits_out);
     }
 
     const int32_t M = static_cast<int32_t>(tokens.size());
+    if (start_pos < 0 || start_pos + M > cfg_.max_seq_len) {
+        return false;
+    }
+
     std::vector<int32_t> slot_blks(M);
     std::vector<int32_t> slot_offs(M);
     for (int32_t m = 0; m < M; ++m) {
@@ -390,10 +603,15 @@ bool LlamaModel::forward_prefill(
         }
     }
 
+    if (do_dump) {
+        std::filesystem::create_directories(dump_dir);
+    }
+
     arena_.reset();
     const int32_t dim = cfg_.dim;
     const int32_t kv_dim = cfg_.kv_dim();
     const int32_t hidden = cfg_.hidden_dim;
+    const int32_t half_dim = cfg_.head_dim() / 2;
     const bool use_avx2 = (backend_ != BackendType::NAIVE_FP32);
 
     float* X        = arena_.alloc_aligned<float>(static_cast<std::size_t>(M) * dim);
@@ -410,6 +628,10 @@ bool LlamaModel::forward_prefill(
             X + static_cast<std::size_t>(m) * dim,
             token_embedding_ + static_cast<std::size_t>(tokens[m]) * dim,
             static_cast<std::size_t>(dim) * sizeof(float));
+    }
+
+    if (do_dump) {
+        write_bin_file(dump_dir + "/embedding.bin", X, static_cast<std::size_t>(M) * dim);
     }
 
     for (int32_t l = 0; l < cfg_.n_layers; ++l) {
@@ -433,12 +655,15 @@ bool LlamaModel::forward_prefill(
         for (int32_t m = 0; m < M; ++m) {
             float* qm = Q + static_cast<std::size_t>(m) * dim;
             float* km = K + static_cast<std::size_t>(m) * kv_dim;
-            const float* vm = V + static_cast<std::size_t>(m) * kv_dim;
-            if (use_avx2) {
-                rope_avx2(qm, km, cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim(), start_pos + m, cfg_.rope_theta);
-            } else {
-                rope_naive(qm, km, cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim(), start_pos + m, cfg_.rope_theta);
-            }
+            float* vm = V + static_cast<std::size_t>(m) * kv_dim;
+
+            if (fp.bq) vec_add_inplace(qm, fp.bq, dim);
+            if (fp.bk) vec_add_inplace(km, fp.bk, kv_dim);
+            if (fp.bv) vec_add_inplace(vm, fp.bv, kv_dim);
+
+            const float* cos_row = rope_cos_.data() + static_cast<std::size_t>(start_pos + m) * half_dim;
+            const float* sin_row = rope_sin_.data() + static_cast<std::size_t>(start_pos + m) * half_dim;
+            rope_apply_cached(qm, km, cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim(), cos_row, sin_row);
             kv_cache.write_kv(l, slot_blks[m], slot_offs[m], km, vm);
         }
 
@@ -472,6 +697,29 @@ bool LlamaModel::forward_prefill(
 
         linear_mat(XB, HB, fp.w_down, q8 ? &q8->w_down : nullptr, M, dim, hidden);
         vec_add_inplace(X, XB, M * dim);
+
+        if (do_dump) {
+            char name_buf[32];
+            std::snprintf(name_buf, sizeof(name_buf), "/layer_%02d.bin", l);
+            write_bin_file(dump_dir + name_buf, X, static_cast<std::size_t>(M) * dim);
+        }
+    }
+
+    if (do_dump) {
+        for (int32_t m = 0; m < M; ++m) {
+            float* xm = X + static_cast<std::size_t>(m) * dim;
+            float* xbm = XB + static_cast<std::size_t>(m) * dim;
+            if (use_avx2) {
+                rmsnorm_avx2(xbm, xm, final_norm_, dim, cfg_.rms_norm_eps);
+            } else {
+                rmsnorm_naive(xbm, xm, final_norm_, dim, cfg_.rms_norm_eps);
+            }
+        }
+        write_bin_file(dump_dir + "/final_norm.bin", XB, static_cast<std::size_t>(M) * dim);
+        const float* last_xb = XB + static_cast<std::size_t>(M - 1) * dim;
+        linear_vec(logits_out, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, last_xb, cfg_.vocab_size, dim);
+        write_bin_file(dump_dir + "/logits.bin", logits_out, static_cast<std::size_t>(cfg_.vocab_size));
+        return true;
     }
 
     const float* last_x = X + static_cast<std::size_t>(M - 1) * dim;
@@ -494,13 +742,13 @@ std::size_t LlamaModel::weight_int8_bytes() const noexcept {
     if (!has_q8_) {
         return 0;
     }
-    std::size_t bytes = static_cast<std::size_t>(cfg_.vocab_size) * cfg_.dim * sizeof(float); // token_embedding
+    std::size_t bytes = static_cast<std::size_t>(cfg_.vocab_size) * cfg_.dim * sizeof(float);
     for (const auto& q8 : layers_q8_) {
         bytes += q8.wq.memory_bytes() + q8.wk.memory_bytes() + q8.wv.memory_bytes() + q8.wo.memory_bytes();
         bytes += q8.w_gate.memory_bytes() + q8.w_up.memory_bytes() + q8.w_down.memory_bytes();
-        bytes += static_cast<std::size_t>(cfg_.dim) * 2 * sizeof(float); // norms
+        bytes += static_cast<std::size_t>(cfg_.dim) * 2 * sizeof(float);
     }
-    bytes += static_cast<std::size_t>(cfg_.dim) * sizeof(float); // final_norm
+    bytes += static_cast<std::size_t>(cfg_.dim) * sizeof(float);
     bytes += lm_head_q8_.memory_bytes();
     return bytes;
 }

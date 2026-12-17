@@ -54,6 +54,16 @@ void softmax_naive(float* x, int32_t size);
 void rope_naive(float* q, float* k, int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, int32_t pos, float theta);
 void swiglu_naive(float* out, const float* gate, const float* up, int32_t size);
 
+// RoPE using precomputed [head_dim / 2] cos/sin table row (rotate_half style)
+void rope_apply_cached(
+    float* q,
+    float* k,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    const float* cos_row,
+    const float* sin_row);
+
 // y[out_dim] = W[out_dim, in_dim] * x[in_dim]
 void gemv_fp32_naive(float* y, const float* W, const float* x, int32_t out_dim, int32_t in_dim);
 

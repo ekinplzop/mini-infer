@@ -4,6 +4,9 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -18,6 +21,8 @@ void print_usage() {
               << "Usage: mini_infer_cli --model <path.minf> [options]\n"
               << "Options:\n"
               << "  --model <path>        Path to .minf model weights (required)\n"
+              << "  --inspect             Validate .minf v2 tensor directory & CRC32 checksums\n"
+              << "  --dump <dir>          Dump prefill hidden states & logits + greedy_tokens.json\n"
               << "  --prompt <text>       Input prompt string\n"
               << "  --tokens <ids>        Comma-separated token IDs (e.g. 1,2,3,4)\n"
               << "  --backend <mode>      naive | avx2 | int8 (default: avx2)\n"
@@ -40,6 +45,35 @@ std::vector<int32_t> parse_token_csv(const std::string& csv) {
     return out;
 }
 
+int run_inspect(const std::string& model_path) {
+    MinfInspectReport rep = LlamaModel::inspect_minf_v2(model_path);
+    std::cout << "[inspect] File: " << model_path << "\n"
+              << "[inspect] Size: " << rep.file_size_bytes << " bytes | Payload end: "
+              << rep.payload_end_bytes << " bytes\n"
+              << "[inspect] Config: dim=" << rep.header.dim
+              << " hidden=" << rep.header.hidden_dim
+              << " layers=" << rep.header.n_layers
+              << " heads=" << rep.header.n_heads << "/" << rep.header.n_kv_heads
+              << " vocab=" << rep.header.vocab_size
+              << " tie=" << rep.header.tie_word_embeddings
+              << " flags=0x" << std::hex << rep.header.flags << std::dec
+              << " tensors=" << rep.tensors.size() << "\n";
+
+    std::size_t passed = 0;
+    for (const auto& t : rep.tensors) {
+        if (t.crc_ok && t.aligned_64) {
+            passed++;
+        } else {
+            std::cerr << "[FAIL] tensor=" << t.name
+                      << " aligned_64=" << t.aligned_64
+                      << " crc_hdr=0x" << std::hex << t.crc32_header
+                      << " crc_calc=0x" << t.crc32_computed << std::dec << "\n";
+        }
+    }
+    std::cout << "[inspect] Checksums verified: " << passed << "/" << rep.tensors.size() << "\n";
+    return rep.all_valid ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -47,6 +81,8 @@ int main(int argc, char** argv) {
     std::string prompt = "Hello mini-infer";
     std::string tokens_csv;
     std::string backend_str = "avx2";
+    std::string dump_dir;
+    bool inspect_only = false;
     int32_t max_tokens = 16;
     SamplerConfig samp_cfg;
 
@@ -57,6 +93,10 @@ int main(int argc, char** argv) {
             return 0;
         } else if (arg == "--model" && i + 1 < argc) {
             model_path = argv[++i];
+        } else if (arg == "--inspect") {
+            inspect_only = true;
+        } else if (arg == "--dump" && i + 1 < argc) {
+            dump_dir = argv[++i];
         } else if (arg == "--prompt" && i + 1 < argc) {
             prompt = argv[++i];
         } else if (arg == "--tokens" && i + 1 < argc) {
@@ -83,6 +123,10 @@ int main(int argc, char** argv) {
     if (model_path.empty()) {
         print_usage();
         return 1;
+    }
+
+    if (inspect_only) {
+        return run_inspect(model_path);
     }
 
     BackendType backend = BackendType::AVX2_FP32;
@@ -129,7 +173,7 @@ int main(int argc, char** argv) {
     std::cout << "\n";
 
     const auto t0 = std::chrono::steady_clock::now();
-    if (!model->forward_prefill(0, prompt_tokens, 0, kv_cache, logits.data())) {
+    if (!model->forward_prefill(0, prompt_tokens, 0, kv_cache, logits.data(), dump_dir)) {
         std::cerr << "Prefill failed\n";
         return 1;
     }
@@ -165,6 +209,22 @@ int main(int argc, char** argv) {
     std::cout << "Prefill: " << prefill_ms << " ms | Decode: " << decode_ms << " ms ("
               << decode_tok_s << " tok/s) | Arena peak: "
               << (model->arena_peak_bytes() / 1024.0) << " KB\n";
+
+    if (!dump_dir.empty()) {
+        std::filesystem::create_directories(dump_dir);
+        std::ofstream jf(dump_dir + "/greedy_tokens.json");
+        jf << "{\n  \"prompt_tokens\": [";
+        for (std::size_t i = 0; i < prompt_tokens.size(); ++i) {
+            if (i > 0) jf << ", ";
+            jf << prompt_tokens[i];
+        }
+        jf << "],\n  \"generated_tokens\": [";
+        for (std::size_t i = 0; i < generated.size(); ++i) {
+            if (i > 0) jf << ", ";
+            jf << generated[i];
+        }
+        jf << "]\n}\n";
+    }
 
     kv_cache.free_sequence(0);
     return 0;

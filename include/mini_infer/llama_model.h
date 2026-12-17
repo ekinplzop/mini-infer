@@ -3,6 +3,7 @@
 #include "mini_infer/config.h"
 #include "mini_infer/kernels.h"
 #include "mini_infer/memory.h"
+#include "mini_infer/minf_format.h"
 #include "mini_infer/mmap_file.h"
 #include "mini_infer/paged_kv_cache.h"
 #include "mini_infer/tokenizer.h"
@@ -20,6 +21,9 @@ struct LayerWeightsFP32 {
     const float* wq        = nullptr; // [dim, dim]
     const float* wk        = nullptr; // [kv_dim, dim]
     const float* wv        = nullptr; // [kv_dim, dim]
+    const float* bq        = nullptr; // [dim] (optional, e.g. Qwen2)
+    const float* bk        = nullptr; // [kv_dim] (optional, e.g. Qwen2)
+    const float* bv        = nullptr; // [kv_dim] (optional, e.g. Qwen2)
     const float* wo        = nullptr; // [dim, dim]
     const float* ffn_norm  = nullptr; // [dim]
     const float* w_gate    = nullptr; // [hidden_dim, dim]
@@ -37,17 +41,40 @@ struct LayerWeightsQ8 {
     QuantizedMatrixQ8 w_down;
 };
 
+struct TensorInspectInfo {
+    std::string          name;
+    MinfDType            dtype = MinfDType::FP32;
+    std::vector<int64_t> shape;
+    uint64_t             offset         = 0;
+    uint64_t             nbytes         = 0;
+    uint32_t             crc32_header   = 0;
+    uint32_t             crc32_computed = 0;
+    bool                 aligned_64     = false;
+    bool                 crc_ok         = false;
+};
+
+struct MinfInspectReport {
+    MinfHeader                     header{};
+    std::size_t                    file_size_bytes = 0;
+    uint64_t                       payload_end_bytes = 0;
+    std::vector<TensorInspectInfo> tensors;
+    bool                           all_valid = false;
+};
+
 /**
  * Llama / Qwen2-style decoder-only Transformer engine.
- * Supports zero-copy MMap loading from .minf, runtime INT8 Q8_0 quantization,
+ * Supports zero-copy MMap loading from .minf v1/v2, QKV biases,
+ * precomputed RoPE tables, runtime INT8 Q8_0 quantization,
  * zero-heap-allocation decode via ArenaAllocator, and PagedAttention KV cache.
  */
 class LlamaModel {
 public:
+    static MinfInspectReport inspect_minf_v2(const std::string& path);
+
     static std::unique_ptr<LlamaModel> load_from_minf(
         const std::string& path,
         BackendType backend = BackendType::AVX2_FP32,
-        bool build_int8 = true);
+        bool build_int8 = false);
 
     static std::unique_ptr<LlamaModel> create_synthetic(
         const ModelConfig& cfg,
@@ -77,13 +104,15 @@ public:
     /**
      * Runs a batched prefill over `tokens` starting at `start_pos` for `seq_id`.
      * Uses batched GEMM for linear projections and computes logits for the final token.
+     * If `dump_dir` is non-empty, writes embedding.bin, layer_XX.bin, final_norm.bin, and logits.bin.
      */
     bool forward_prefill(
         int32_t seq_id,
         const std::vector<int32_t>& tokens,
         int32_t start_pos,
         PagedKVCacheManager& kv_cache,
-        float* logits_out);
+        float* logits_out,
+        const std::string& dump_dir = "");
 
     std::size_t weight_fp32_bytes() const noexcept;
     std::size_t weight_int8_bytes() const noexcept;
@@ -92,6 +121,7 @@ public:
 private:
     explicit LlamaModel(const ModelConfig& cfg, BackendType backend);
     void init_arena(int32_t max_batch_tokens = 256);
+    void init_rope_cache();
     void bind_fp32_pointers(const float* base_weights, bool tie_embeddings);
 
     void linear_vec(float* y, const float* w_fp32, const QuantizedMatrixQ8* w_q8,
@@ -115,6 +145,9 @@ private:
 
     std::vector<LayerWeightsQ8> layers_q8_;
     QuantizedMatrixQ8 lm_head_q8_;
+
+    std::vector<float> rope_cos_;
+    std::vector<float> rope_sin_;
 
     Tokenizer tokenizer_;
     ArenaAllocator arena_;

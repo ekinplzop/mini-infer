@@ -292,7 +292,7 @@ void PagedKVCacheManager::paged_attention_decode(
     const SequenceKVTable& tbl = get_table(seq_id);
     const int32_t len = (attend_len > 0 && attend_len <= tbl.seq_len) ? attend_len : tbl.seq_len;
     if (len <= 0) {
-        std::memset(out, 0, static_cast<std::size_t>(cfg_.dim) * sizeof(float));
+        std::memset(out, 0, static_cast<std::size_t>(cfg_.n_heads) * head_dim_ * sizeof(float));
         return;
     }
 
