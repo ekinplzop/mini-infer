@@ -17,3 +17,24 @@
   - Tokenizer 当前为贪心最长匹配占位实现（Phase 4 替换为 byte-level BPE）。
   - `Sampler::sample` 仍存在单步 `std::vector` 分配（Phase 5 消除并加 `operator new` 计数证明）。
 - **下一步**：执行 Phase 2（`.minf` v2 张量目录 + QKV bias + RoPE 预计算表 + `export_hf.py` 升级 + 下载真实模型并验证 CRC32）。
+
+### Phase 0 `scripts/audit.ps1` 汇总表
+
+```text
+Check                Status Detail
+-----                ------ ------
+git.history          PASS   1 commits, phase tags: phase-0
+git.worktree         PASS   clean
+cmake.sources        PASS   13 sources all present
+build.configure      PASS   ok
+build.compile        PASS   ok, 0 warning lines
+tests.unit           PASS   exit 0 (5/5 test suites passed)
+golden.hf            TODO   tools/compare_golden.py not present (Phase 3 gate)
+golden.tokenizer     TODO   tools/tokenizer_cases.py not present (Phase 4 gate)
+claims.unverified    PASS   claims consistent with golden status
+bench.synthetic      WARN   2 benchmark sites use synthetic weights
+zero-alloc.static    WARN   32 heap-alloc sites in hot dirs (must be outside decode loop)
+simd.silent-fallback WARN   1 calls to *_naive inside SIMD files
+code.todo            INFO   0 TODO/FIXME/stub markers
+docs.progress        PASS   updated 0.0 h ago
+```
