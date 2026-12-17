@@ -1,0 +1,15 @@
+build/
+cmake-build-*/
+models/
+tests/golden_hf/
+*.safetensors
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+__pycache__/
+*.pyc
+.vscode/
+.vs/
+*.swp

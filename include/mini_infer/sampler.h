@@ -1,0 +1,27 @@
+#pragma once
+
+#include <cstdint>
+#include <random>
+
+namespace mini_infer {
+
+struct SamplerConfig {
+    float    temperature = 0.0f; // 0.0f => greedy argmax
+    int32_t  top_k       = 40;
+    float    top_p       = 0.9f;
+    uint32_t seed        = 42;
+};
+
+class Sampler {
+public:
+    explicit Sampler(SamplerConfig cfg = {});
+
+    int32_t sample(const float* logits, int32_t vocab_size);
+    const SamplerConfig& config() const noexcept { return cfg_; }
+
+private:
+    SamplerConfig cfg_;
+    std::mt19937 rng_;
+};
+
+} // namespace mini_infer

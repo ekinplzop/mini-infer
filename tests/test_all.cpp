@@ -1,0 +1,440 @@
+#include "mini_infer/kernels.h"
+#include "mini_infer/llama_model.h"
+#include "mini_infer/paged_kv_cache.h"
+#include "mini_infer/sampler.h"
+#include "mini_infer/scheduler.h"
+
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace mini_infer;
+
+namespace {
+
+int g_tests_run = 0;
+int g_tests_failed = 0;
+
+#define CHECK_TRUE(cond, msg)                                                              \
+    do {                                                                                   \
+        if (!(cond)) {                                                                     \
+            std::cerr << "  [FAIL] " << __func__ << ":" << __LINE__ << " -> " << (msg)     \
+                      << "\n";                                                             \
+            g_tests_failed++;                                                              \
+            return;                                                                        \
+        }                                                                                  \
+    } while (0)
+
+double max_abs_diff(const float* a, const float* b, std::size_t n) {
+    double m = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double d = std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+        if (d > m) m = d;
+    }
+    return m;
+}
+
+double cosine_similarity(const float* a, const float* b, std::size_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+        na  += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+        nb  += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    const double denom = std::sqrt(na) * std::sqrt(nb);
+    return (denom > 0.0) ? (dot / denom) : 1.0;
+}
+
+std::vector<float> random_vec(std::size_t n, uint32_t seed, float std_dev = 1.0f) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, std_dev);
+    std::vector<float> v(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        v[i] = dist(rng);
+    }
+    return v;
+}
+
+std::string resolve_fixture_path(const std::string& rel) {
+    std::vector<std::string> candidates = {
+        rel,
+        "../" + rel,
+        "../../" + rel,
+    };
+    for (const auto& c : candidates) {
+        if (std::filesystem::exists(c)) {
+            return c;
+        }
+    }
+    return rel;
+}
+
+void test_operators_aligned_and_irregular() {
+    g_tests_run++;
+    for (int32_t dim : {128, 131, 256, 333}) {
+        auto x = random_vec(dim, 100 + dim);
+        auto w = random_vec(dim, 200 + dim);
+        std::vector<float> out_ref(dim), out_avx(dim);
+
+        rmsnorm_naive(out_ref.data(), x.data(), w.data(), dim, 1e-5f);
+        rmsnorm_avx2(out_avx.data(), x.data(), w.data(), dim, 1e-5f);
+        double err = max_abs_diff(out_ref.data(), out_avx.data(), dim);
+        CHECK_TRUE(err < 1e-5, "rmsnorm_avx2 mismatch: err=" + std::to_string(err));
+
+        // Softmax normal + extreme values stability check
+        std::vector<float> sm_ref = x;
+        std::vector<float> sm_avx = x;
+        sm_ref[0] = 1e4f;
+        sm_avx[0] = 1e4f;
+        sm_ref[dim - 1] = -1e4f;
+        sm_avx[dim - 1] = -1e4f;
+        softmax_naive(sm_ref.data(), dim);
+        softmax_avx2(sm_avx.data(), dim);
+        double sm_sum = 0.0;
+        for (float v : sm_avx) {
+            CHECK_TRUE(std::isfinite(v), "softmax produced non-finite value");
+            sm_sum += v;
+        }
+        CHECK_TRUE(std::fabs(sm_sum - 1.0) < 1e-5, "softmax sum != 1");
+        CHECK_TRUE(max_abs_diff(sm_ref.data(), sm_avx.data(), dim) < 1e-5, "softmax_avx2 mismatch");
+
+        // SwiGLU
+        auto g = random_vec(dim, 300 + dim);
+        auto u = random_vec(dim, 400 + dim);
+        swiglu_naive(out_ref.data(), g.data(), u.data(), dim);
+        swiglu_avx2(out_avx.data(), g.data(), u.data(), dim);
+        CHECK_TRUE(max_abs_diff(out_ref.data(), out_avx.data(), dim) < 1e-5, "swiglu_avx2 mismatch");
+    }
+
+    // RoPE GQA check
+    {
+        const int32_t n_heads = 6, n_kv_heads = 2, head_dim = 64, pos = 17;
+        auto q_ref = random_vec(n_heads * head_dim, 501);
+        auto k_ref = random_vec(n_kv_heads * head_dim, 502);
+        auto q_avx = q_ref;
+        auto k_avx = k_ref;
+        rope_naive(q_ref.data(), k_ref.data(), n_heads, n_kv_heads, head_dim, pos, 10000.0f);
+        rope_avx2(q_avx.data(), k_avx.data(), n_heads, n_kv_heads, head_dim, pos, 10000.0f);
+        CHECK_TRUE(max_abs_diff(q_ref.data(), q_avx.data(), q_ref.size()) < 1e-6, "rope q mismatch");
+        CHECK_TRUE(max_abs_diff(k_ref.data(), k_avx.data(), k_ref.size()) < 1e-6, "rope k mismatch");
+    }
+
+    // GEMV + GEMM aligned and irregular dimensions
+    for (auto shape : std::vector<std::pair<int32_t, int32_t>>{{256, 256}, {77, 131}, {512, 300}}) {
+        const int32_t out_dim = shape.first;
+        const int32_t in_dim  = shape.second;
+        auto W = random_vec(static_cast<std::size_t>(out_dim) * in_dim, 601 + out_dim, 0.2f);
+        auto x = random_vec(in_dim, 602 + in_dim, 0.5f);
+        std::vector<float> y_ref(out_dim), y_avx(out_dim);
+
+        gemv_fp32_naive(y_ref.data(), W.data(), x.data(), out_dim, in_dim);
+        gemv_fp32_avx2(y_avx.data(), W.data(), x.data(), out_dim, in_dim);
+        double err = max_abs_diff(y_ref.data(), y_avx.data(), out_dim);
+        CHECK_TRUE(err < 1e-4, "gemv_fp32_avx2 mismatch: err=" + std::to_string(err));
+
+        const int32_t M = 7; // non-multiple of 4 to test tail branch too
+        auto A = random_vec(static_cast<std::size_t>(M) * in_dim, 701, 0.4f);
+        std::vector<float> C_ref(M * out_dim), C_avx(M * out_dim);
+        gemm_fp32_naive(C_ref.data(), A.data(), W.data(), M, out_dim, in_dim);
+        gemm_fp32_avx2(C_avx.data(), A.data(), W.data(), M, out_dim, in_dim);
+        double gerr = max_abs_diff(C_ref.data(), C_avx.data(), C_ref.size());
+        CHECK_TRUE(gerr < 1e-4, "gemm_fp32_avx2 mismatch: err=" + std::to_string(gerr));
+    }
+
+    std::cout << "  [PASS] test_operators_aligned_and_irregular\n";
+}
+
+void test_quantization_q8_0() {
+    g_tests_run++;
+    ArenaAllocator scratch(1024 * 1024);
+
+    for (auto shape : std::vector<std::pair<int32_t, int32_t>>{{256, 512}, {77, 131}}) {
+        const int32_t out_dim = shape.first;
+        const int32_t in_dim  = shape.second;
+        auto W = random_vec(static_cast<std::size_t>(out_dim) * in_dim, 800 + out_dim, 0.25f);
+        auto x = random_vec(in_dim, 900 + in_dim, 0.5f);
+
+        QuantStats stats{};
+        QuantizedMatrixQ8 qm = quantize_fp32_to_q8_0(W.data(), out_dim, in_dim, &stats);
+        CHECK_TRUE(stats.cosine_sim > 0.999, "Q8_0 weight cosine_sim too low");
+        if (in_dim % kQ8GroupSize == 0) {
+            CHECK_TRUE(stats.compression_ratio > 3.5, "Q8_0 aligned compression ratio < 3.5");
+        } else {
+            CHECK_TRUE(stats.compression_ratio > 2.8, "Q8_0 padded compression ratio < 2.8");
+        }
+
+        // Verify scalar vs AVX2 vector quantization agreement (allowing rounding tie differences <= 1 LSB)
+        std::vector<int8_t> qs_ref(qm.padded_in_dim), qs_avx(qm.padded_in_dim);
+        std::vector<float> sc_ref(qm.groups_per_row), sc_avx(qm.groups_per_row);
+        quantize_vec_q8_0(x.data(), in_dim, qs_ref.data(), sc_ref.data());
+        quantize_vec_q8_0_avx2(x.data(), in_dim, qs_avx.data(), sc_avx.data());
+        CHECK_TRUE(max_abs_diff(sc_ref.data(), sc_avx.data(), qm.groups_per_row) < 1e-6, "q8 scale mismatch");
+        for (int32_t i = 0; i < qm.padded_in_dim; ++i) {
+            CHECK_TRUE(std::abs(static_cast<int>(qs_ref[i]) - static_cast<int>(qs_avx[i])) <= 1,
+                       "q8 vec quant diff > 1 LSB");
+        }
+
+        std::vector<float> y_fp32(out_dim), y_q8_naive(out_dim), y_q8_avx(out_dim);
+        gemv_fp32_naive(y_fp32.data(), W.data(), x.data(), out_dim, in_dim);
+        scratch.reset();
+        gemv_q8_0_naive(y_q8_naive.data(), qm, x.data(), &scratch);
+        scratch.reset();
+        gemv_q8_0_avx2(y_q8_avx.data(), qm, x.data(), &scratch);
+
+        double sim_naive = cosine_similarity(y_fp32.data(), y_q8_naive.data(), out_dim);
+        double sim_avx   = cosine_similarity(y_fp32.data(), y_q8_avx.data(), out_dim);
+        CHECK_TRUE(sim_naive > 0.998, "gemv_q8_0_naive cosine_sim < 0.998");
+        CHECK_TRUE(sim_avx > 0.998, "gemv_q8_0_avx2 cosine_sim < 0.998");
+
+        // Compare GEMM Q8_0 vs FP32
+        const int32_t M = 5;
+        auto A = random_vec(static_cast<std::size_t>(M) * in_dim, 950, 0.5f);
+        std::vector<float> C_fp32(M * out_dim), C_q8(M * out_dim);
+        gemm_fp32_naive(C_fp32.data(), A.data(), W.data(), M, out_dim, in_dim);
+        scratch.reset();
+        gemm_q8_0_avx2(C_q8.data(), A.data(), qm, M, &scratch);
+        double gemm_sim = cosine_similarity(C_fp32.data(), C_q8.data(), C_fp32.size());
+        CHECK_TRUE(gemm_sim > 0.998, "gemm_q8_0_avx2 cosine_sim < 0.998");
+    }
+
+    std::cout << "  [PASS] test_quantization_q8_0\n";
+}
+
+void test_paged_kv_cache_and_cow() {
+    g_tests_run++;
+    ModelConfig cfg;
+    cfg.dim = 128;
+    cfg.n_layers = 2;
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 2;
+    cfg.kv_block_size = 16;
+    cfg.max_seq_len = 256;
+
+    const int32_t num_blocks = 16;
+    PagedKVCacheManager kv(cfg, num_blocks);
+    CHECK_TRUE(kv.free_blocks() == num_blocks, "initial free blocks mismatch");
+
+    // 1. Verify multi-block PagedAttention matches dense contiguous attention
+    const int32_t seq_len = 50; // spans 4 physical blocks (16 + 16 + 16 + 2)
+    const int32_t kv_dim = cfg.kv_dim();
+    std::vector<float> dense_k(static_cast<std::size_t>(seq_len) * kv_dim);
+    std::vector<float> dense_v(static_cast<std::size_t>(seq_len) * kv_dim);
+
+    CHECK_TRUE(kv.allocate_sequence(1), "allocate seq 1 failed");
+    auto k_all = random_vec(dense_k.size(), 1101);
+    auto v_all = random_vec(dense_v.size(), 1102);
+
+    for (int32_t t = 0; t < seq_len; ++t) {
+        int32_t blk = -1, off = 0;
+        CHECK_TRUE(kv.append_token_slot(1, blk, off), "append_token_slot failed");
+        const float* kt = k_all.data() + static_cast<std::size_t>(t) * kv_dim;
+        const float* vt = v_all.data() + static_cast<std::size_t>(t) * kv_dim;
+        kv.write_kv(0, blk, off, kt, vt);
+        std::copy(kt, kt + kv_dim, dense_k.data() + static_cast<std::size_t>(t) * kv_dim);
+        std::copy(vt, vt + kv_dim, dense_v.data() + static_cast<std::size_t>(t) * kv_dim);
+    }
+
+    auto q = random_vec(cfg.dim, 1103);
+    std::vector<float> out_dense(cfg.dim), out_paged_naive(cfg.dim), out_paged_avx(cfg.dim);
+    dense_attention_reference(out_dense.data(), q.data(), dense_k.data(), dense_v.data(),
+                              seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim());
+    kv.paged_attention_decode(1, 0, q.data(), out_paged_naive.data(), false);
+    kv.paged_attention_decode(1, 0, q.data(), out_paged_avx.data(), true);
+
+    CHECK_TRUE(max_abs_diff(out_dense.data(), out_paged_naive.data(), cfg.dim) < 1e-5,
+               "paged_attention naive != dense");
+    CHECK_TRUE(max_abs_diff(out_dense.data(), out_paged_avx.data(), cfg.dim) < 1e-5,
+               "paged_attention avx2 != dense");
+    kv.free_sequence(1);
+    CHECK_TRUE(kv.free_blocks() == num_blocks, "free_sequence leaked blocks");
+
+    // 2. Verify Prefix Sharing & Copy-on-Write isolation
+    CHECK_TRUE(kv.allocate_sequence(10), "allocate parent failed");
+    const int32_t prefix_len = 20; // 1 full block (16) + 1 partial block (4)
+    for (int32_t t = 0; t < prefix_len; ++t) {
+        int32_t blk = -1, off = 0;
+        CHECK_TRUE(kv.append_token_slot(10, blk, off), "append parent failed");
+        std::vector<float> kt(kv_dim, static_cast<float>(t + 1));
+        std::vector<float> vt(kv_dim, static_cast<float>(t + 101));
+        kv.write_kv(0, blk, off, kt.data(), vt.data());
+    }
+    const int32_t free_before_fork = kv.free_blocks();
+    CHECK_TRUE(kv.fork_sequence(10, 11), "fork_sequence failed");
+    CHECK_TRUE(kv.free_blocks() == free_before_fork, "fork should not allocate new blocks immediately");
+
+    const auto& tbl10 = kv.get_table(10);
+    const auto& tbl11 = kv.get_table(11);
+    CHECK_TRUE(tbl10.block_ids == tbl11.block_ids, "forked blocks should match parent");
+    CHECK_TRUE(kv.block_ref_count(tbl10.block_ids[0]) == 2, "shared full block ref_count != 2");
+    CHECK_TRUE(kv.block_ref_count(tbl10.block_ids[1]) == 2, "shared tail block ref_count != 2");
+
+    // Child appends a token into the shared partial tail block -> triggers CoW!
+    int32_t c_blk = -1, c_off = 0;
+    CHECK_TRUE(kv.append_token_slot(11, c_blk, c_off), "child append failed");
+    CHECK_TRUE(kv.cow_copy_count() == 1, "CoW did not trigger on shared partial block");
+    CHECK_TRUE(c_off == 4, "child offset unexpected");
+    CHECK_TRUE(kv.get_table(11).block_ids[0] == kv.get_table(10).block_ids[0],
+               "full prefix block should stay shared");
+    CHECK_TRUE(kv.get_table(11).block_ids[1] != kv.get_table(10).block_ids[1],
+               "tail block should have diverged after CoW");
+    CHECK_TRUE(kv.block_ref_count(kv.get_table(10).block_ids[0]) == 2, "prefix block ref_count != 2");
+    CHECK_TRUE(kv.block_ref_count(kv.get_table(10).block_ids[1]) == 1, "parent tail ref_count != 1");
+    CHECK_TRUE(kv.block_ref_count(kv.get_table(11).block_ids[1]) == 1, "child tail ref_count != 1");
+
+    std::vector<float> child_k(kv_dim, 999.0f), child_v(kv_dim, 888.0f);
+    kv.write_kv(0, c_blk, c_off, child_k.data(), child_v.data());
+
+    // Parent appends its own token at offset 4 with completely different values -> no corruption
+    int32_t p_blk = -1, p_off = 0;
+    CHECK_TRUE(kv.append_token_slot(10, p_blk, p_off), "parent append failed");
+    CHECK_TRUE(p_blk != c_blk && p_off == 4, "parent isolation failed");
+    std::vector<float> parent_k(kv_dim, -77.0f), parent_v(kv_dim, -66.0f);
+    kv.write_kv(0, p_blk, p_off, parent_k.data(), parent_v.data());
+
+    // Verify child slot 4 wasn't overwritten by parent
+    CHECK_TRUE(std::fabs(kv.k_slot_ptr(0, c_blk, 4)[0] - 999.0f) < 1e-6, "child data corrupted");
+    CHECK_TRUE(std::fabs(kv.k_slot_ptr(0, p_blk, 4)[0] - (-77.0f)) < 1e-6, "parent data corrupted");
+
+    kv.free_sequence(10);
+    kv.free_sequence(11);
+    CHECK_TRUE(kv.free_blocks() == num_blocks, "CoW cleanup leaked blocks");
+
+    std::cout << "  [PASS] test_paged_kv_cache_and_cow\n";
+}
+
+void test_scheduler_and_preemption() {
+    g_tests_run++;
+    ModelConfig cfg;
+    cfg.dim = 64;
+    cfg.hidden_dim = 128;
+    cfg.n_layers = 1;
+    cfg.n_heads = 2;
+    cfg.n_kv_heads = 2;
+    cfg.vocab_size = 128;
+    cfg.max_seq_len = 128;
+    cfg.kv_block_size = 8;
+
+    auto model = LlamaModel::create_synthetic(cfg, 123, BackendType::AVX2_FP32, false);
+    Sampler sampler(SamplerConfig{0.0f, 40, 0.9f, 42});
+
+    // Constrain KV blocks to 6 blocks (6 * 8 = 48 token slots total) while running 4 requests
+    // whose combined lengths exceed 48 tokens -> forces preemption & recovery!
+    const int32_t tight_blocks = 6;
+    PagedKVCacheManager kv(cfg, tight_blocks);
+    ContinuousBatchScheduler sched(4);
+
+    std::vector<InferenceRequest> reqs;
+    for (int32_t i = 0; i < 4; ++i) {
+        InferenceRequest r;
+        r.req_id = i + 1;
+        r.prompt_tokens = {1, 2, 3, 4, 5, 6}; // 6 tokens (1 block)
+        r.max_new_tokens = 18;                // total 24 tokens (3 blocks each => 4*3=12 > 6 blocks!)
+        reqs.push_back(std::move(r));
+    }
+
+    BatchRunMetrics metrics = sched.run_all(std::move(reqs), *model, kv, sampler);
+    CHECK_TRUE(metrics.completed_requests == 4, "not all requests completed under preemption");
+    CHECK_TRUE(metrics.total_generated_tokens == 72, "unexpected total generated tokens");
+    CHECK_TRUE(metrics.total_preemptions > 0, "expected KV preemption to occur under tight block budget");
+    CHECK_TRUE(kv.free_blocks() == tight_blocks, "scheduler leaked KV blocks after completion");
+
+    for (const auto& r : sched.finished_requests()) {
+        CHECK_TRUE(static_cast<int32_t>(r.generated_tokens.size()) == 18, "request missing generated tokens");
+    }
+
+    std::cout << "  [PASS] test_scheduler_and_preemption (preemptions=" << metrics.total_preemptions << ")\n";
+}
+
+void test_end_to_end_python_golden() {
+    g_tests_run++;
+    const std::string model_path  = resolve_fixture_path("tests/data/tiny_model.minf");
+    const std::string golden_path = resolve_fixture_path("tests/data/golden_logits.bin");
+
+    std::ifstream gf(golden_path, std::ios::binary);
+    CHECK_TRUE(gf.is_open(), "failed to open golden_logits.bin at " + golden_path);
+
+    uint32_t num_prompt = 0, num_steps = 0;
+    int32_t vocab_size = 0;
+    gf.read(reinterpret_cast<char*>(&num_prompt), sizeof(uint32_t));
+    gf.read(reinterpret_cast<char*>(&num_steps), sizeof(uint32_t));
+    gf.read(reinterpret_cast<char*>(&vocab_size), sizeof(int32_t));
+
+    std::vector<int32_t> prompt_tokens(num_prompt);
+    std::vector<int32_t> golden_preds(num_steps);
+    std::vector<float>   golden_logits(static_cast<std::size_t>(num_steps) * vocab_size);
+
+    gf.read(reinterpret_cast<char*>(prompt_tokens.data()), num_prompt * sizeof(int32_t));
+    gf.read(reinterpret_cast<char*>(golden_preds.data()), num_steps * sizeof(int32_t));
+    gf.read(reinterpret_cast<char*>(golden_logits.data()), golden_logits.size() * sizeof(float));
+    CHECK_TRUE(gf.good(), "truncated golden_logits.bin");
+
+    auto model = LlamaModel::load_from_minf(model_path, BackendType::NAIVE_FP32, true);
+    CHECK_TRUE(model->config().vocab_size == vocab_size, "vocab_size mismatch");
+    Sampler greedy(SamplerConfig{0.0f, 40, 0.9f, 42});
+
+    // Test NAIVE_FP32, AVX2_FP32 (both token-by-token and prefill), and AVX2_INT8
+    for (BackendType bt : {BackendType::NAIVE_FP32, BackendType::AVX2_FP32, BackendType::AVX2_INT8}) {
+        model->set_backend(bt);
+        PagedKVCacheManager kv(model->config(), 16);
+        kv.allocate_sequence(0);
+
+        std::vector<float> logits(vocab_size);
+        CHECK_TRUE(model->forward_prefill(0, prompt_tokens, 0, kv, logits.data()), "prefill failed");
+
+        const float* ref0 = golden_logits.data();
+        double err0 = max_abs_diff(logits.data(), ref0, vocab_size);
+        double sim0 = cosine_similarity(logits.data(), ref0, vocab_size);
+        int32_t pred0 = greedy.sample(logits.data(), vocab_size);
+
+        if (bt != BackendType::AVX2_INT8) {
+            CHECK_TRUE(err0 < 1e-4, std::string(backend_name(bt)) + " prefill err=" + std::to_string(err0));
+            CHECK_TRUE(pred0 == golden_preds[0], std::string(backend_name(bt)) + " prefill top-1 mismatch");
+        } else {
+            CHECK_TRUE(sim0 > 0.99, "INT8 prefill cosine_sim=" + std::to_string(sim0));
+            CHECK_TRUE(pred0 == golden_preds[0], "INT8 prefill top-1 mismatch");
+        }
+
+        int32_t cur_tok = pred0;
+        for (uint32_t s = 1; s < num_steps; ++s) {
+            const int32_t pos = static_cast<int32_t>(num_prompt + s - 1);
+            CHECK_TRUE(model->forward_token(0, cur_tok, pos, kv, logits.data()), "decode failed");
+
+            const float* refs = golden_logits.data() + static_cast<std::size_t>(s) * vocab_size;
+            double errs = max_abs_diff(logits.data(), refs, vocab_size);
+            double sims = cosine_similarity(logits.data(), refs, vocab_size);
+            int32_t preds = greedy.sample(logits.data(), vocab_size);
+
+            if (bt != BackendType::AVX2_INT8) {
+                CHECK_TRUE(errs < 1e-4, std::string(backend_name(bt)) + " step err=" + std::to_string(errs));
+                CHECK_TRUE(preds == golden_preds[s], std::string(backend_name(bt)) + " step top-1 mismatch");
+            } else {
+                CHECK_TRUE(sims > 0.99, "INT8 step cosine_sim=" + std::to_string(sims));
+                CHECK_TRUE(preds == golden_preds[s], "INT8 step top-1 mismatch");
+            }
+            cur_tok = preds;
+        }
+        kv.free_sequence(0);
+    }
+
+    std::cout << "  [PASS] test_end_to_end_python_golden (FP32 max_err < 1e-4, INT8 cos_sim > 0.99 & 100% top-1 match)\n";
+}
+
+} // namespace
+
+int main() {
+    std::cout << "Running mini-infer test suite...\n";
+    test_operators_aligned_and_irregular();
+    test_quantization_q8_0();
+    test_paged_kv_cache_and_cow();
+    test_scheduler_and_preemption();
+    test_end_to_end_python_golden();
+
+    std::cout << "\nSummary: " << (g_tests_run - g_tests_failed) << "/" << g_tests_run << " test suites passed.\n";
+    return (g_tests_failed == 0) ? 0 : 1;
+}

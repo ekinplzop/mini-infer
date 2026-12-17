@@ -1,0 +1,47 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace mini_infer {
+
+enum class BackendType : uint8_t {
+    NAIVE_FP32 = 0,
+    AVX2_FP32  = 1,
+    AVX2_INT8  = 2,
+};
+
+inline const char* backend_name(BackendType b) {
+    switch (b) {
+        case BackendType::NAIVE_FP32: return "NAIVE_FP32";
+        case BackendType::AVX2_FP32:  return "AVX2_FP32";
+        case BackendType::AVX2_INT8:  return "AVX2_INT8";
+    }
+    return "UNKNOWN";
+}
+
+enum class QuantType : uint32_t {
+    NONE_FP32 = 0,
+    Q8_0      = 1,
+};
+
+struct ModelConfig {
+    int32_t dim          = 128;
+    int32_t hidden_dim   = 384;
+    int32_t n_layers     = 2;
+    int32_t n_heads      = 4;
+    int32_t n_kv_heads   = 2;
+    int32_t vocab_size   = 512;
+    int32_t max_seq_len  = 256;
+    float   rms_norm_eps = 1e-5f;
+    float   rope_theta   = 10000.0f;
+    int32_t kv_block_size = 16;
+    QuantType quant_type = QuantType::NONE_FP32;
+    int32_t group_size   = 32;
+
+    int32_t head_dim() const { return dim / n_heads; }
+    int32_t kv_dim() const { return n_kv_heads * head_dim(); }
+    int32_t kv_mul() const { return n_heads / n_kv_heads; }
+};
+
+} // namespace mini_infer
