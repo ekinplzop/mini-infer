@@ -353,102 +353,108 @@ void gemv_fp32_gate_up_swiglu_avx2(
     }
 }
 
+namespace {
+
+template <int kRows>
+inline void fp32_gemm_tile(
+    float* C,
+    const float* A,
+    const float* W,
+    int32_t m0,
+    int32_t n0,
+    int32_t n1,
+    int32_t N,
+    int32_t K) {
+    const float* a_ptrs[kRows];
+    float* c_ptrs[kRows];
+    for (int i = 0; i < kRows; ++i) {
+        a_ptrs[i] = A + static_cast<std::size_t>(m0 + i) * K;
+        c_ptrs[i] = C + static_cast<std::size_t>(m0 + i) * N;
+    }
+
+    for (int32_t n = n0; n < n1; ++n) {
+        const float* w = W + static_cast<std::size_t>(n) * K;
+        __m256 acc[kRows];
+        for (int i = 0; i < kRows; ++i) {
+            acc[i] = _mm256_setzero_ps();
+        }
+
+        int32_t k = 0;
+        for (; k + 8 <= K; k += 8) {
+            const __m256 vw = _mm256_loadu_ps(w + k);
+            for (int i = 0; i < kRows; ++i) {
+                acc[i] = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptrs[i] + k), vw, acc[i]);
+            }
+        }
+
+        float sums[kRows];
+        for (int i = 0; i < kRows; ++i) {
+            sums[i] = hsum_avx2(acc[i]);
+        }
+        for (; k < K; ++k) {
+            const float wv = w[k];
+            for (int i = 0; i < kRows; ++i) {
+                sums[i] += a_ptrs[i][k] * wv;
+            }
+        }
+        for (int i = 0; i < kRows; ++i) {
+            c_ptrs[i][n] = sums[i];
+        }
+    }
+}
+
+inline void dispatch_fp32_gemm_tile(
+    float* C,
+    const float* A,
+    const float* W,
+    int32_t m0,
+    int32_t m_cnt,
+    int32_t n0,
+    int32_t n1,
+    int32_t N,
+    int32_t K) {
+    switch (m_cnt) {
+        case 4: fp32_gemm_tile<4>(C, A, W, m0, n0, n1, N, K); break;
+        case 3: fp32_gemm_tile<3>(C, A, W, m0, n0, n1, N, K); break;
+        case 2: fp32_gemm_tile<2>(C, A, W, m0, n0, n1, N, K); break;
+        case 1: fp32_gemm_tile<1>(C, A, W, m0, n0, n1, N, K); break;
+        default: break;
+    }
+}
+
+} // namespace
+
 void gemm_fp32_avx2(float* C, const float* A, const float* W, int32_t M, int32_t N, int32_t K) {
     // C[M, N] = A[M, K] * W[N, K]^T
-    // When M is small (e.g. prompt prefill M=16..31), parallelize across N so all CPU cores stay busy.
-    const bool use_omp = (static_cast<int64_t>(M) * N * K) >= 65536;
+    // nb-outer tiling: each thread reuses W[n0..n1] in cache across all mb blocks (single weight read per step).
+    const bool use_omp = (static_cast<int64_t>(M) * N * K) >= 32768;
+    constexpr int32_t kTileN = 16;
     const int32_t m_blocks = (M + 3) / 4;
+    const int32_t n_blocks = (N + kTileN - 1) / kTileN;
 
-    if (m_blocks < 8) {
-#pragma omp parallel for schedule(static) if (use_omp)
-        for (int32_t n = 0; n < N; ++n) {
-            const float* w = W + static_cast<std::size_t>(n) * K;
-            for (int32_t m = 0; m < M; ++m) {
-                const float* a_row = A + static_cast<std::size_t>(m) * K;
-                __m256 acc0 = _mm256_setzero_ps();
-                __m256 acc1 = _mm256_setzero_ps();
-                int32_t k = 0;
-                for (; k + 16 <= K; k += 16) {
-                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a_row + k),     _mm256_loadu_ps(w + k),     acc0);
-                    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a_row + k + 8), _mm256_loadu_ps(w + k + 8), acc1);
-                }
-                acc0 = _mm256_add_ps(acc0, acc1);
-                for (; k + 8 <= K; k += 8) {
-                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a_row + k), _mm256_loadu_ps(w + k), acc0);
-                }
-                float s = hsum_avx2(acc0);
-                for (; k < K; ++k) {
-                    s += a_row[k] * w[k];
-                }
-                C[static_cast<std::size_t>(m) * N + n] = s;
-            }
+    if (n_blocks < 16 && m_blocks >= 4) {
+        const int32_t total_tiles = m_blocks * n_blocks;
+        const int32_t omp_chunk = std::max<int32_t>(1, total_tiles / 64);
+#pragma omp parallel for schedule(dynamic, omp_chunk) if (use_omp)
+        for (int32_t tile = 0; tile < total_tiles; ++tile) {
+            const int32_t nb = tile / m_blocks;
+            const int32_t mb = tile % m_blocks;
+            const int32_t m0 = mb * 4;
+            const int32_t n0 = nb * kTileN;
+            const int32_t n1 = std::min(N, n0 + kTileN);
+            dispatch_fp32_gemm_tile(C, A, W, m0, std::min(4, M - m0), n0, n1, N, K);
         }
         return;
     }
 
-#pragma omp parallel for schedule(static) if (use_omp)
-    for (int32_t mb = 0; mb < m_blocks; ++mb) {
-        const int32_t m0 = mb * 4;
-        const int32_t m_cnt = std::min(4, M - m0);
-        if (m_cnt == 4) {
-            const float* a0 = A + static_cast<std::size_t>(m0) * K;
-            const float* a1 = a0 + K;
-            const float* a2 = a1 + K;
-            const float* a3 = a2 + K;
-            float* c0 = C + static_cast<std::size_t>(m0) * N;
-            float* c1 = c0 + N;
-            float* c2 = c1 + N;
-            float* c3 = c2 + N;
-
-            for (int32_t n = 0; n < N; ++n) {
-                const float* w = W + static_cast<std::size_t>(n) * K;
-                __m256 acc0 = _mm256_setzero_ps();
-                __m256 acc1 = _mm256_setzero_ps();
-                __m256 acc2 = _mm256_setzero_ps();
-                __m256 acc3 = _mm256_setzero_ps();
-
-                int32_t k = 0;
-                for (; k + 8 <= K; k += 8) {
-                    __m256 vw = _mm256_loadu_ps(w + k);
-                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + k), vw, acc0);
-                    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + k), vw, acc1);
-                    acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(a2 + k), vw, acc2);
-                    acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(a3 + k), vw, acc3);
-                }
-                float s0 = hsum_avx2(acc0);
-                float s1 = hsum_avx2(acc1);
-                float s2 = hsum_avx2(acc2);
-                float s3 = hsum_avx2(acc3);
-                for (; k < K; ++k) {
-                    const float wv = w[k];
-                    s0 += a0[k] * wv;
-                    s1 += a1[k] * wv;
-                    s2 += a2[k] * wv;
-                    s3 += a3[k] * wv;
-                }
-                c0[n] = s0;
-                c1[n] = s1;
-                c2[n] = s2;
-                c3[n] = s3;
-            }
-        } else {
-            for (int32_t m = m0; m < M; ++m) {
-                const float* a_row = A + static_cast<std::size_t>(m) * K;
-                float* c_row = C + static_cast<std::size_t>(m) * N;
-                for (int32_t n = 0; n < N; ++n) {
-                    const float* w_row = W + static_cast<std::size_t>(n) * K;
-                    __m256 acc = _mm256_setzero_ps();
-                    int32_t k = 0;
-                    for (; k + 8 <= K; k += 8) {
-                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a_row + k), _mm256_loadu_ps(w_row + k), acc);
-                    }
-                    float s = hsum_avx2(acc);
-                    for (; k < K; ++k) {
-                        s += a_row[k] * w_row[k];
-                    }
-                    c_row[n] = s;
-                }
-            }
+    const int32_t omp_chunk = std::max<int32_t>(1, n_blocks / 64);
+#pragma omp parallel for schedule(dynamic, omp_chunk) if (use_omp)
+    for (int32_t nb = 0; nb < n_blocks; ++nb) {
+        const int32_t n0 = nb * kTileN;
+        const int32_t n1 = std::min(N, n0 + kTileN);
+        for (int32_t mb = 0; mb < m_blocks; ++mb) {
+            const int32_t m0 = mb * 4;
+            dispatch_fp32_gemm_tile(C, A, W, m0, std::min(4, M - m0), n0, n1, N, K);
         }
     }
 }

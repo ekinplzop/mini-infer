@@ -904,6 +904,181 @@ void test_offline_q8_minf_v2() {
     std::cout << "  [PASS] test_offline_q8_minf_v2\n";
 }
 
+void test_paged_kv_telemetry_conservation() {
+    g_tests_run++;
+    ModelConfig cfg{};
+    cfg.dim = 64;
+    cfg.hidden_dim = 128;
+    cfg.n_layers = 2;
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 2;
+    cfg.vocab_size = 128;
+    cfg.max_seq_len = 128;
+
+    PagedKVCacheManager kv(cfg, 16);
+    CHECK_TRUE(kv.allocate_sequence(0), "alloc seq 0");
+    std::vector<float> dummy_k(cfg.kv_dim(), 0.5f), dummy_v(cfg.kv_dim(), 0.5f);
+    for (int i = 0; i < 20; ++i) {
+        int32_t blk = -1, off = 0;
+        CHECK_TRUE(kv.append_token_slot(0, blk, off), "append seq 0");
+        kv.write_kv(0, blk, off, dummy_k.data(), dummy_v.data());
+    }
+    CHECK_TRUE(kv.fork_sequence(0, 1), "fork 0 -> 1");
+    CHECK_TRUE(kv.fork_sequence(0, 2), "fork 0 -> 2");
+
+    KVTelemetry t1 = kv.telemetry();
+    CHECK_TRUE(t1.used_blocks == 2, "expected 2 shared physical blocks");
+    CHECK_TRUE(t1.physical_used_slots == 20, "expected 20 deduplicated physical slots");
+    CHECK_TRUE(t1.physical_utilization <= 1.0 && t1.memory_utilization <= 1.0,
+               "physical utilization must never exceed 1.0 on shared prefixes");
+    CHECK_TRUE(std::abs(t1.physical_utilization - (20.0 / 32.0)) < 1e-9,
+               "expected exact 20/32 physical utilization");
+    CHECK_TRUE(t1.logical_tokens == 60, "expected 60 logical tokens across 3 sequences");
+    CHECK_TRUE(t1.logical_blocks_without_sharing == 6, "expected 6 logical blocks without sharing");
+    CHECK_TRUE(t1.prefix_sharing_saved_blocks == 4, "expected 4 saved physical blocks");
+
+    // Append to seq 1 triggers CoW on shared partial tail block (offset = 4 != 0)
+    int32_t blk1 = -1, off1 = 0;
+    CHECK_TRUE(kv.append_token_slot(1, blk1, off1), "CoW append seq 1");
+    KVTelemetry t2 = kv.telemetry();
+    CHECK_TRUE(t2.cow_copies == 1, "expected 1 CoW copy");
+    CHECK_TRUE(t2.used_blocks == 3, "expected 3 physical blocks after CoW");
+    CHECK_TRUE(t2.physical_used_slots == 25, "expected 16 + 4 + 5 = 25 physical slots");
+    CHECK_TRUE(t2.physical_utilization <= 1.0 && t2.memory_utilization <= 1.0,
+               "physical utilization after CoW must stay <= 1.0");
+    CHECK_TRUE(t2.logical_tokens == 61, "expected 61 logical tokens");
+    CHECK_TRUE(t2.prefix_sharing_saved_blocks == 3, "expected 3 saved physical blocks after CoW");
+
+    kv.free_sequence(0);
+    kv.free_sequence(1);
+    kv.free_sequence(2);
+    CHECK_TRUE(kv.free_blocks() == kv.total_blocks(), "all blocks freed");
+    std::cout << "  [PASS] test_paged_kv_telemetry_conservation\n";
+}
+
+void test_batched_decode_and_scheduler_parity() {
+    g_tests_run++;
+    ModelConfig cfg{};
+    cfg.dim = 128;
+    cfg.hidden_dim = 256;
+    cfg.n_layers = 2;
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 2;
+    cfg.vocab_size = 128;
+    cfg.max_seq_len = 128;
+
+    auto model = LlamaModel::create_synthetic(cfg, 123, BackendType::AVX2_FP32, true);
+    const std::vector<int32_t> shared_prefix = {
+        3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63, 67, 71
+    }; // 18 tokens: 1 full block + 2 partial tokens -> tests CoW tail isolation!
+
+    std::vector<InferenceRequest> base_reqs;
+    for (int i = 0; i < 10; ++i) {
+        InferenceRequest r;
+        r.req_id = i + 1;
+        if (i < 4) {
+            r.prompt_tokens = shared_prefix;
+            for (int k = 0; k < 5 + i * 2; ++k) {
+                r.prompt_tokens.push_back((17 + i * 9 + k * 5) % (cfg.vocab_size - 4) + 2);
+            }
+            r.max_new_tokens = 12 - i;
+        } else {
+            const int plen = 22 + (i % 3) * 7;
+            for (int k = 0; k < plen; ++k) {
+                r.prompt_tokens.push_back((5 + i * 13 + k * 7) % (cfg.vocab_size - 4) + 2);
+            }
+            r.max_new_tokens = 6 + (i % 4) * 4;
+        }
+        r.eos_token_id = -1;
+        base_reqs.push_back(r);
+    }
+
+    for (BackendType bk : {BackendType::AVX2_FP32, BackendType::AVX2_INT8}) {
+        model->set_backend(bk);
+
+        // 1. Direct forward_batch_decode logits equivalence vs serial forward_token
+        {
+            PagedKVCacheManager kv_b(cfg, 16), kv_s(cfg, 16);
+            std::vector<std::vector<int32_t>> prompts = {
+                {2, 5, 9, 13},
+                {3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63, 67},
+                {4, 8, 12, 16, 20, 24, 28, 32, 36}
+            };
+            std::vector<int32_t> seq_ids = {10, 20, 30};
+            std::vector<int32_t> next_tok = {14, 18, 22};
+            std::vector<int32_t> pos(3);
+            std::vector<float> logits_serial(static_cast<std::size_t>(3) * cfg.vocab_size);
+            std::vector<float> logits_batch(static_cast<std::size_t>(3) * cfg.vocab_size);
+
+            for (std::size_t i = 0; i < 3; ++i) {
+                CHECK_TRUE(kv_s.allocate_sequence(seq_ids[i]), "alloc serial seq");
+                CHECK_TRUE(kv_b.allocate_sequence(seq_ids[i]), "alloc batch seq");
+                std::vector<float> tmp(cfg.vocab_size);
+                CHECK_TRUE(model->forward_prefill(seq_ids[i], prompts[i], 0, kv_s, tmp.data()), "prefill s");
+                CHECK_TRUE(model->forward_prefill(seq_ids[i], prompts[i], 0, kv_b, tmp.data()), "prefill b");
+                pos[i] = static_cast<int32_t>(prompts[i].size());
+                CHECK_TRUE(model->forward_token(
+                    seq_ids[i], next_tok[i], pos[i], kv_s, logits_serial.data() + i * cfg.vocab_size),
+                    "serial forward_token failed");
+            }
+            CHECK_TRUE(model->forward_batch_decode(seq_ids, next_tok, pos, kv_b, logits_batch.data()),
+                       "forward_batch_decode failed");
+            const double diff = max_abs_diff(logits_serial.data(), logits_batch.data(), 3 * cfg.vocab_size);
+            CHECK_TRUE(diff < 1e-4, "batch decode logits vs serial mismatch: " + std::to_string(diff));
+        }
+
+        // 2. Compute standalone serial greedy baseline per request
+        Sampler greedy(SamplerConfig{0.0f, 0, 1.0f, 42});
+        std::vector<std::vector<int32_t>> ref_outputs(base_reqs.size());
+        {
+            PagedKVCacheManager kv_ref(cfg, 32);
+            std::vector<float> logits(cfg.vocab_size);
+            for (std::size_t i = 0; i < base_reqs.size(); ++i) {
+                const auto& r = base_reqs[i];
+                CHECK_TRUE(kv_ref.allocate_sequence(1), "ref alloc");
+                CHECK_TRUE(model->forward_prefill(1, r.prompt_tokens, 0, kv_ref, logits.data()), "ref prefill");
+                int32_t tok = greedy.sample(logits.data(), cfg.vocab_size);
+                ref_outputs[i].push_back(tok);
+                for (int32_t s = 1; s < r.max_new_tokens; ++s) {
+                    const int32_t p = static_cast<int32_t>(r.prompt_tokens.size()) + s - 1;
+                    CHECK_TRUE(model->forward_token(1, tok, p, kv_ref, logits.data()), "ref decode");
+                    tok = greedy.sample(logits.data(), cfg.vocab_size);
+                    ref_outputs[i].push_back(tok);
+                }
+                kv_ref.free_sequence(1);
+            }
+        }
+
+        // 3. Tight KV budget (12 blocks) forcing CoW + Preemption + Continuous Batched Decode
+        {
+            PagedKVCacheManager kv_cb(cfg, 12);
+            ContinuousBatchScheduler sched(4);
+            CHECK_TRUE(sched.register_shared_prefix(shared_prefix, *model, kv_cb, -1),
+                       "register_shared_prefix failed");
+            BatchRunMetrics m = sched.run_all(base_reqs, *model, kv_cb, greedy);
+            sched.clear_shared_prefix(kv_cb);
+
+            CHECK_TRUE(m.completed_requests == static_cast<int32_t>(base_reqs.size()),
+                       "not all requests completed");
+            CHECK_TRUE(m.peak_physical_utilization <= 1.0,
+                       "scheduler peak physical utilization exceeded 1.0");
+            CHECK_TRUE(m.peak_saved_blocks > 0, "expected prefix sharing saved blocks > 0");
+            CHECK_TRUE(kv_cb.free_blocks() == kv_cb.total_blocks(), "leaked KV blocks after CB run");
+
+            std::unordered_map<int32_t, std::vector<int32_t>> actual;
+            for (const auto& f : sched.finished_requests()) {
+                actual[f.req_id] = f.generated_tokens;
+            }
+            for (std::size_t i = 0; i < base_reqs.size(); ++i) {
+                CHECK_TRUE(actual[base_reqs[i].req_id] == ref_outputs[i],
+                           "CB parity mismatch for req_id " + std::to_string(base_reqs[i].req_id));
+            }
+        }
+    }
+
+    std::cout << "  [PASS] test_batched_decode_and_scheduler_parity\n";
+}
+
 } // namespace
 
 int main() {
@@ -918,6 +1093,8 @@ int main() {
     test_streaming_utf8_decoder();
     test_zero_heap_alloc_decode();
     test_offline_q8_minf_v2();
+    test_paged_kv_telemetry_conservation();
+    test_batched_decode_and_scheduler_parity();
 
     std::cout << "\nSummary: " << (g_tests_run - g_tests_failed) << "/" << g_tests_run << " test suites passed.\n";
     return (g_tests_failed == 0) ? 0 : 1;

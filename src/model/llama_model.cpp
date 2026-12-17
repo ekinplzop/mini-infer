@@ -85,9 +85,12 @@ void LlamaModel::init_arena(int32_t max_batch_tokens) {
     const std::size_t hidden = static_cast<std::size_t>(cfg_.hidden_dim);
     const std::size_t q8_pad = static_cast<std::size_t>(std::max(dim, hidden) + 64);
     const std::size_t max_seq = static_cast<std::size_t>(std::max<int32_t>(cfg_.max_seq_len, 4096));
+    const std::size_t batch_attn_scores =
+        static_cast<std::size_t>(std::max<int32_t>(cfg_.n_heads, 1)) * 16 * std::min<std::size_t>(max_seq, 4096);
+    const std::size_t score_floats = std::max<std::size_t>(max_seq, batch_attn_scores);
 
     const std::size_t bytes =
-        (max_m * (5 * dim + 2 * kv_dim + 2 * hidden) + max_seq + 8192) * sizeof(float)
+        (max_m * (5 * dim + 2 * kv_dim + 2 * hidden) + score_floats + 8192) * sizeof(float)
         + max_m * q8_pad * sizeof(int8_t)
         + max_m * (q8_pad / kQ8GroupSize + 16) * sizeof(float)
         + 64 * 1024;
@@ -738,6 +741,172 @@ bool LlamaModel::forward_token(
     }
 
     linear_vec(logits_out, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, xb, cfg_.vocab_size, dim);
+    return true;
+}
+
+bool LlamaModel::forward_batch_decode(
+    const std::vector<int32_t>& seq_ids,
+    const std::vector<int32_t>& tokens,
+    const std::vector<int32_t>& positions,
+    PagedKVCacheManager& kv_cache,
+    float* logits_out) {
+    const int32_t B = static_cast<int32_t>(seq_ids.size());
+    if (B == 0) {
+        return true;
+    }
+    if (static_cast<int32_t>(tokens.size()) != B || static_cast<int32_t>(positions.size()) != B) {
+        return false;
+    }
+    if (B == 1) {
+        return forward_token(seq_ids[0], tokens[0], positions[0], kv_cache, logits_out);
+    }
+
+    for (int32_t b = 0; b < B; ++b) {
+        if (tokens[b] < 0 || tokens[b] >= cfg_.vocab_size ||
+            positions[b] < 0 || positions[b] >= cfg_.max_seq_len) {
+            return false;
+        }
+    }
+
+    // Grow arena lazily only if batch ever exceeds initialized capacity (steady-state B <= 256 stays zero-alloc).
+    if (B > kPrefillChunkSize) {
+        init_arena(B);
+    }
+
+    int32_t stack_blks[64];
+    int32_t stack_offs[64];
+    std::vector<int32_t> heap_blks;
+    std::vector<int32_t> heap_offs;
+    int32_t* slot_blks = stack_blks;
+    int32_t* slot_offs = stack_offs;
+    if (B > 64) {
+        heap_blks.resize(B);
+        heap_offs.resize(B);
+        slot_blks = heap_blks.data();
+        slot_offs = heap_offs.data();
+    }
+
+    for (int32_t b = 0; b < B; ++b) {
+        if (!kv_cache.append_token_slot(seq_ids[b], slot_blks[b], slot_offs[b])) {
+            return false;
+        }
+    }
+
+    arena_.reset();
+    const int32_t dim = cfg_.dim;
+    const int32_t kv_dim = cfg_.kv_dim();
+    const int32_t hidden = cfg_.hidden_dim;
+    const int32_t half_dim = cfg_.head_dim() / 2;
+    const bool use_avx2 = (backend_ != BackendType::NAIVE_FP32);
+
+    float* X       = arena_.alloc_aligned<float>(static_cast<std::size_t>(B) * dim);
+    float* XB      = arena_.alloc_aligned<float>(static_cast<std::size_t>(B) * dim);
+    float* Q       = arena_.alloc_aligned<float>(static_cast<std::size_t>(B) * dim);
+    float* K       = arena_.alloc_aligned<float>(static_cast<std::size_t>(B) * kv_dim);
+    float* V       = arena_.alloc_aligned<float>(static_cast<std::size_t>(B) * kv_dim);
+    float* AttnOut = arena_.alloc_aligned<float>(static_cast<std::size_t>(B) * dim);
+    float* HB      = arena_.alloc_aligned<float>(static_cast<std::size_t>(B) * hidden);
+    float* HB2     = arena_.alloc_aligned<float>(static_cast<std::size_t>(B) * hidden);
+
+    int8_t* xq_buf = nullptr;
+    float*  xs_buf = nullptr;
+    if (backend_ == BackendType::AVX2_INT8 && has_q8_) {
+        const int32_t padded_dim = layers_q8_[0].wq.padded_in_dim;
+        xq_buf = arena_.alloc_aligned<int8_t>(static_cast<std::size_t>(B) * padded_dim);
+        xs_buf = arena_.alloc_aligned<float>(static_cast<std::size_t>(B) * (padded_dim / kQ8GroupSize));
+    }
+
+    for (int32_t b = 0; b < B; ++b) {
+        if (token_embedding_) {
+            std::memcpy(
+                X + static_cast<std::size_t>(b) * dim,
+                token_embedding_ + static_cast<std::size_t>(tokens[b]) * dim,
+                static_cast<std::size_t>(dim) * sizeof(float));
+        } else {
+            dequantize_row_q8_0(X + static_cast<std::size_t>(b) * dim, embed_tokens_q8_, tokens[b]);
+        }
+    }
+
+    for (int32_t l = 0; l < cfg_.n_layers; ++l) {
+        const auto& fp = layers_fp32_[l];
+        const auto* q8 = has_q8_ ? &layers_q8_[l] : nullptr;
+
+        for (int32_t b = 0; b < B; ++b) {
+            float* xb_row = XB + static_cast<std::size_t>(b) * dim;
+            const float* x_row = X + static_cast<std::size_t>(b) * dim;
+            if (use_avx2) {
+                rmsnorm_avx2(xb_row, x_row, fp.attn_norm, dim, cfg_.rms_norm_eps);
+            } else {
+                rmsnorm_naive(xb_row, x_row, fp.attn_norm, dim, cfg_.rms_norm_eps);
+            }
+        }
+
+        if (backend_ == BackendType::AVX2_INT8) {
+            quantize_rows_q8_0_avx2(XB, B, dim, q8->wq.padded_in_dim, xq_buf, xs_buf);
+            gemm_q8_0_qkv_prequant_avx2(Q, K, V, xq_buf, xs_buf, q8->wq, q8->wk, q8->wv, B);
+        } else {
+            linear_mat(Q, XB, fp.wq, nullptr, B, dim, dim);
+            linear_mat(K, XB, fp.wk, nullptr, B, kv_dim, dim);
+            linear_mat(V, XB, fp.wv, nullptr, B, kv_dim, dim);
+        }
+
+        for (int32_t b = 0; b < B; ++b) {
+            float* qb = Q + static_cast<std::size_t>(b) * dim;
+            float* kb = K + static_cast<std::size_t>(b) * kv_dim;
+            float* vb = V + static_cast<std::size_t>(b) * kv_dim;
+            if (fp.bq) vec_add_inplace(qb, fp.bq, dim);
+            if (fp.bk) vec_add_inplace(kb, fp.bk, kv_dim);
+            if (fp.bv) vec_add_inplace(vb, fp.bv, kv_dim);
+
+            const float* cos_row = rope_cos_.data() + static_cast<std::size_t>(positions[b]) * half_dim;
+            const float* sin_row = rope_sin_.data() + static_cast<std::size_t>(positions[b]) * half_dim;
+            rope_apply_cached(qb, kb, cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim(), cos_row, sin_row);
+            kv_cache.write_kv(l, slot_blks[b], slot_offs[b], kb, vb);
+        }
+
+        kv_cache.paged_attention_batch_decode(seq_ids, l, Q, AttnOut, use_avx2, &arena_);
+
+        linear_mat(XB, AttnOut, fp.wo, q8 ? &q8->wo : nullptr, B, dim, dim);
+        vec_add_inplace(X, XB, B * dim);
+
+        for (int32_t b = 0; b < B; ++b) {
+            float* xb_row = XB + static_cast<std::size_t>(b) * dim;
+            const float* x_row = X + static_cast<std::size_t>(b) * dim;
+            if (use_avx2) {
+                rmsnorm_avx2(xb_row, x_row, fp.ffn_norm, dim, cfg_.rms_norm_eps);
+            } else {
+                rmsnorm_naive(xb_row, x_row, fp.ffn_norm, dim, cfg_.rms_norm_eps);
+            }
+        }
+
+        if (backend_ == BackendType::AVX2_INT8) {
+            quantize_rows_q8_0_avx2(XB, B, dim, q8->w_gate.padded_in_dim, xq_buf, xs_buf);
+            gemm_q8_0_gate_up_swiglu_prequant_avx2(HB, xq_buf, xs_buf, q8->w_gate, q8->w_up, B);
+        } else {
+            linear_mat(HB,  XB, fp.w_gate, nullptr, B, hidden, dim);
+            linear_mat(HB2, XB, fp.w_up,   nullptr, B, hidden, dim);
+            if (use_avx2) {
+                swiglu_avx2(HB, HB, HB2, B * hidden);
+            } else {
+                swiglu_naive(HB, HB, HB2, B * hidden);
+            }
+        }
+
+        linear_mat(XB, HB, fp.w_down, q8 ? &q8->w_down : nullptr, B, dim, hidden);
+        vec_add_inplace(X, XB, B * dim);
+    }
+
+    for (int32_t b = 0; b < B; ++b) {
+        float* xb_row = XB + static_cast<std::size_t>(b) * dim;
+        const float* x_row = X + static_cast<std::size_t>(b) * dim;
+        if (use_avx2) {
+            rmsnorm_avx2(xb_row, x_row, final_norm_, dim, cfg_.rms_norm_eps);
+        } else {
+            rmsnorm_naive(xb_row, x_row, final_norm_, dim, cfg_.rms_norm_eps);
+        }
+    }
+
+    linear_mat(logits_out, XB, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, B, cfg_.vocab_size, dim);
     return true;
 }
 

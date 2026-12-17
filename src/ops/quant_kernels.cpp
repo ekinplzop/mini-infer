@@ -540,6 +540,301 @@ void gemv_q8_0_gate_up_swiglu_avx2(
     }
 }
 
+namespace {
+
+template <int kRows>
+inline void q8_gemm_tile(
+    float* C,
+    const int8_t* a_qs,
+    const float* a_sc,
+    const QuantizedMatrixQ8& W,
+    int32_t m0,
+    int32_t n0,
+    int32_t n1) {
+    const int32_t N = W.out_dim;
+    const int32_t groups_per_row = W.groups_per_row;
+    const int8_t* wq_base = W.qs_data();
+    const float*  ws_base = W.scales_data();
+    const __m256i ones16 = _mm256_set1_epi16(1);
+
+    const int8_t* xq[kRows];
+    const float*  xs[kRows];
+    float*        cp[kRows];
+    for (int i = 0; i < kRows; ++i) {
+        xq[i] = a_qs + static_cast<std::size_t>(m0 + i) * W.padded_in_dim;
+        xs[i] = a_sc + static_cast<std::size_t>(m0 + i) * groups_per_row;
+        cp[i] = C    + static_cast<std::size_t>(m0 + i) * N;
+    }
+
+    for (int32_t r = n0; r < n1; ++r) {
+        const int8_t* w_q = wq_base + static_cast<std::size_t>(r) * W.padded_in_dim;
+        const float*  w_s = ws_base + static_cast<std::size_t>(r) * groups_per_row;
+
+        __m256 acc[kRows];
+        for (int i = 0; i < kRows; ++i) {
+            acc[i] = _mm256_setzero_ps();
+        }
+
+        for (int32_t g = 0; g < groups_per_row; ++g) {
+            const int32_t off = g * kQ8GroupSize;
+            const __m256i vw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_q + off));
+            const __m256i abs_w = _mm256_sign_epi8(vw, vw);
+            const float ws = w_s[g];
+
+            for (int i = 0; i < kRows; ++i) {
+                const __m256i vxi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq[i] + off));
+                const __m256 fi = _mm256_cvtepi32_ps(
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(vxi, vw)), ones16));
+                acc[i] = _mm256_fmadd_ps(fi, _mm256_set1_ps(ws * xs[i][g]), acc[i]);
+            }
+        }
+
+        for (int i = 0; i < kRows; ++i) {
+            cp[i][r] = hsum_avx2_q(acc[i]);
+        }
+    }
+}
+
+template <int kRows>
+inline void q8_gate_up_swiglu_tile(
+    float* HB,
+    const int8_t* a_qs,
+    const float* a_sc,
+    const QuantizedMatrixQ8& w_gate,
+    const QuantizedMatrixQ8& w_up,
+    int32_t m0,
+    int32_t n0,
+    int32_t n1) {
+    const int32_t N = w_gate.out_dim;
+    const int32_t groups_per_row = w_gate.groups_per_row;
+    const int8_t* wg_q = w_gate.qs_data();
+    const float*  wg_s = w_gate.scales_data();
+    const int8_t* wu_q = w_up.qs_data();
+    const float*  wu_s = w_up.scales_data();
+    const __m256i ones16 = _mm256_set1_epi16(1);
+
+    const int8_t* xq[kRows];
+    const float*  xs[kRows];
+    float*        out[kRows];
+    for (int i = 0; i < kRows; ++i) {
+        xq[i]  = a_qs + static_cast<std::size_t>(m0 + i) * w_gate.padded_in_dim;
+        xs[i]  = a_sc + static_cast<std::size_t>(m0 + i) * groups_per_row;
+        out[i] = HB   + static_cast<std::size_t>(m0 + i) * N;
+    }
+
+    for (int32_t r = n0; r < n1; ++r) {
+        const int8_t* g_q = wg_q + static_cast<std::size_t>(r) * w_gate.padded_in_dim;
+        const float*  g_s = wg_s + static_cast<std::size_t>(r) * groups_per_row;
+        const int8_t* u_q = wu_q + static_cast<std::size_t>(r) * w_up.padded_in_dim;
+        const float*  u_s = wu_s + static_cast<std::size_t>(r) * groups_per_row;
+
+        __m256 ag[kRows];
+        __m256 au[kRows];
+        for (int i = 0; i < kRows; ++i) {
+            ag[i] = _mm256_setzero_ps();
+            au[i] = _mm256_setzero_ps();
+        }
+
+        for (int32_t g = 0; g < groups_per_row; ++g) {
+            const int32_t off = g * kQ8GroupSize;
+            const __m256i vwg = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(g_q + off));
+            const __m256i abs_wg = _mm256_sign_epi8(vwg, vwg);
+            const float gs = g_s[g];
+
+            const __m256i vwu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_q + off));
+            const __m256i abs_wu = _mm256_sign_epi8(vwu, vwu);
+            const float us = u_s[g];
+
+            for (int i = 0; i < kRows; ++i) {
+                const __m256i vxi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq[i] + off));
+                const float x_scale = xs[i][g];
+                const __m256 fg = _mm256_cvtepi32_ps(
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(abs_wg, _mm256_sign_epi8(vxi, vwg)), ones16));
+                const __m256 fu = _mm256_cvtepi32_ps(
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(abs_wu, _mm256_sign_epi8(vxi, vwu)), ones16));
+                ag[i] = _mm256_fmadd_ps(fg, _mm256_set1_ps(gs * x_scale), ag[i]);
+                au[i] = _mm256_fmadd_ps(fu, _mm256_set1_ps(us * x_scale), au[i]);
+            }
+        }
+
+        for (int i = 0; i < kRows; ++i) {
+            const float gate_val = hsum_avx2_q(ag[i]);
+            const float up_val   = hsum_avx2_q(au[i]);
+            out[i][r] = (gate_val / (1.0f + std::exp(-gate_val))) * up_val;
+        }
+    }
+}
+
+inline void dispatch_q8_gemm_tile(
+    float* C,
+    const int8_t* a_qs,
+    const float* a_sc,
+    const QuantizedMatrixQ8& W,
+    int32_t m0,
+    int32_t m_cnt,
+    int32_t n0,
+    int32_t n1) {
+    switch (m_cnt) {
+        case 4: q8_gemm_tile<4>(C, a_qs, a_sc, W, m0, n0, n1); break;
+        case 3: q8_gemm_tile<3>(C, a_qs, a_sc, W, m0, n0, n1); break;
+        case 2: q8_gemm_tile<2>(C, a_qs, a_sc, W, m0, n0, n1); break;
+        case 1: q8_gemm_tile<1>(C, a_qs, a_sc, W, m0, n0, n1); break;
+        default: break;
+    }
+}
+
+inline void dispatch_q8_gate_up_swiglu_tile(
+    float* HB,
+    const int8_t* a_qs,
+    const float* a_sc,
+    const QuantizedMatrixQ8& w_gate,
+    const QuantizedMatrixQ8& w_up,
+    int32_t m0,
+    int32_t m_cnt,
+    int32_t n0,
+    int32_t n1) {
+    switch (m_cnt) {
+        case 4: q8_gate_up_swiglu_tile<4>(HB, a_qs, a_sc, w_gate, w_up, m0, n0, n1); break;
+        case 3: q8_gate_up_swiglu_tile<3>(HB, a_qs, a_sc, w_gate, w_up, m0, n0, n1); break;
+        case 2: q8_gate_up_swiglu_tile<2>(HB, a_qs, a_sc, w_gate, w_up, m0, n0, n1); break;
+        case 1: q8_gate_up_swiglu_tile<1>(HB, a_qs, a_sc, w_gate, w_up, m0, n0, n1); break;
+        default: break;
+    }
+}
+
+} // namespace
+
+void quantize_rows_q8_0_avx2(
+    const float* A,
+    int32_t M,
+    int32_t K,
+    int32_t padded_k,
+    int8_t* out_qs,
+    float* out_sc) {
+    const int32_t groups_per_row = padded_k / kQ8GroupSize;
+#pragma omp parallel for schedule(static) if (M >= 16)
+    for (int32_t m = 0; m < M; ++m) {
+        quantize_vec_q8_0_avx2(
+            A + static_cast<std::size_t>(m) * K,
+            K,
+            out_qs + static_cast<std::size_t>(m) * padded_k,
+            out_sc + static_cast<std::size_t>(m) * groups_per_row);
+    }
+}
+
+void gemm_q8_0_prequant_avx2(
+    float* C,
+    const int8_t* a_qs,
+    const float* a_sc,
+    const QuantizedMatrixQ8& W,
+    int32_t M) {
+    const int32_t N = W.out_dim;
+    // nb-outer L1-reuse tiling: keep W[n0..n1] in L1 across all mb blocks to stream weights once from DRAM.
+    constexpr int32_t kTileN = 16;
+    const int32_t m_blocks = (M + 3) / 4;
+    const int32_t n_blocks = (N + kTileN - 1) / kTileN;
+    const bool use_omp = (static_cast<int64_t>(M) * N * W.padded_in_dim) >= 32768;
+
+    if (n_blocks < 16 && m_blocks >= 4) {
+        const int32_t total_tiles = m_blocks * n_blocks;
+        const int32_t omp_chunk = std::max<int32_t>(1, total_tiles / 64);
+#pragma omp parallel for schedule(dynamic, omp_chunk) if (use_omp)
+        for (int32_t tile = 0; tile < total_tiles; ++tile) {
+            const int32_t nb = tile / m_blocks;
+            const int32_t mb = tile % m_blocks;
+            const int32_t m0 = mb * 4;
+            const int32_t n0 = nb * kTileN;
+            const int32_t n1 = std::min(N, n0 + kTileN);
+            dispatch_q8_gemm_tile(C, a_qs, a_sc, W, m0, std::min(4, M - m0), n0, n1);
+        }
+        return;
+    }
+
+    const int32_t omp_chunk = std::max<int32_t>(1, n_blocks / 64);
+#pragma omp parallel for schedule(dynamic, omp_chunk) if (use_omp)
+    for (int32_t nb = 0; nb < n_blocks; ++nb) {
+        const int32_t n0 = nb * kTileN;
+        const int32_t n1 = std::min(N, n0 + kTileN);
+        for (int32_t mb = 0; mb < m_blocks; ++mb) {
+            const int32_t m0 = mb * 4;
+            dispatch_q8_gemm_tile(C, a_qs, a_sc, W, m0, std::min(4, M - m0), n0, n1);
+        }
+    }
+}
+
+void gemm_q8_0_qkv_prequant_avx2(
+    float* Q,
+    float* K,
+    float* V,
+    const int8_t* a_qs,
+    const float* a_sc,
+    const QuantizedMatrixQ8& wq,
+    const QuantizedMatrixQ8& wk,
+    const QuantizedMatrixQ8& wv,
+    int32_t M) {
+    constexpr int32_t kTileN = 16;
+    const int32_t m_blocks = (M + 3) / 4;
+    const int32_t nq_blocks = (wq.out_dim + kTileN - 1) / kTileN;
+    const int32_t nk_blocks = (wk.out_dim + kTileN - 1) / kTileN;
+    const int32_t nv_blocks = (wv.out_dim + kTileN - 1) / kTileN;
+    const int32_t total_n_blocks = nq_blocks + nk_blocks + nv_blocks;
+    const int64_t total_ops = static_cast<int64_t>(M) *
+        (wq.out_dim + wk.out_dim + wv.out_dim) * wq.padded_in_dim;
+    const bool use_omp = total_ops >= 32768;
+    const int32_t omp_chunk = std::max<int32_t>(1, total_n_blocks / 64);
+
+#pragma omp parallel for schedule(dynamic, omp_chunk) if (use_omp)
+    for (int32_t nb = 0; nb < total_n_blocks; ++nb) {
+        float* C = nullptr;
+        const QuantizedMatrixQ8* W = nullptr;
+        int32_t local_nb = nb;
+        if (nb < nq_blocks) {
+            C = Q;
+            W = &wq;
+        } else if (nb < nq_blocks + nk_blocks) {
+            C = K;
+            W = &wk;
+            local_nb = nb - nq_blocks;
+        } else {
+            C = V;
+            W = &wv;
+            local_nb = nb - nq_blocks - nk_blocks;
+        }
+        const int32_t n0 = local_nb * kTileN;
+        const int32_t n1 = std::min(W->out_dim, n0 + kTileN);
+        for (int32_t mb = 0; mb < m_blocks; ++mb) {
+            const int32_t m0 = mb * 4;
+            dispatch_q8_gemm_tile(C, a_qs, a_sc, *W, m0, std::min(4, M - m0), n0, n1);
+        }
+    }
+}
+
+void gemm_q8_0_gate_up_swiglu_prequant_avx2(
+    float* HB,
+    const int8_t* a_qs,
+    const float* a_sc,
+    const QuantizedMatrixQ8& w_gate,
+    const QuantizedMatrixQ8& w_up,
+    int32_t M) {
+    constexpr int32_t kTileN = 16;
+    const int32_t N = w_gate.out_dim;
+    const int32_t m_blocks = (M + 3) / 4;
+    const int32_t n_blocks = (N + kTileN - 1) / kTileN;
+    const bool use_omp = (static_cast<int64_t>(M) * N * w_gate.padded_in_dim) >= 16384;
+    const int32_t omp_chunk = std::max<int32_t>(1, n_blocks / 64);
+
+#pragma omp parallel for schedule(dynamic, omp_chunk) if (use_omp)
+    for (int32_t nb = 0; nb < n_blocks; ++nb) {
+        const int32_t n0 = nb * kTileN;
+        const int32_t n1 = std::min(N, n0 + kTileN);
+        for (int32_t mb = 0; mb < m_blocks; ++mb) {
+            const int32_t m0 = mb * 4;
+            dispatch_q8_gate_up_swiglu_tile(
+                HB, a_qs, a_sc, w_gate, w_up, m0, std::min(4, M - m0), n0, n1);
+        }
+    }
+}
+
 void gemm_q8_0_avx2(float* C, const float* A, const QuantizedMatrixQ8& W, int32_t M, ArenaAllocator* scratch) {
     ArenaScope scope(scratch);
     const int32_t groups_per_row = W.groups_per_row;
@@ -561,102 +856,8 @@ void gemm_q8_0_avx2(float* C, const float* A, const QuantizedMatrixQ8& W, int32_
         a_sc = fallback_sc.data();
     }
 
-#pragma omp parallel for schedule(static) if (M >= 16)
-    for (int32_t m = 0; m < M; ++m) {
-        quantize_vec_q8_0_avx2(
-            A + static_cast<std::size_t>(m) * W.in_dim,
-            W.in_dim,
-            a_qs + static_cast<std::size_t>(m) * W.padded_in_dim,
-            a_sc + static_cast<std::size_t>(m) * groups_per_row);
-    }
-
-    const int32_t N = W.out_dim;
-    const int8_t* wq_base = W.qs_data();
-    const float*  ws_base = W.scales_data();
-
-    // 4-row M-register blocking + 64-column N-strip tiling (256B cache-line aligned, zero false sharing)
-    constexpr int32_t kTileN = 64;
-    const int32_t m_blocks = (M + 3) / 4;
-    const int32_t n_blocks = (N + kTileN - 1) / kTileN;
-    const int32_t total_tiles = m_blocks * n_blocks;
-    const bool use_omp = (static_cast<int64_t>(M) * N * W.padded_in_dim) >= 65536;
-    const __m256i ones16 = _mm256_set1_epi16(1);
-
-#pragma omp parallel for schedule(guided) if (use_omp)
-    for (int32_t tile = 0; tile < total_tiles; ++tile) {
-        const int32_t mb = tile / n_blocks;
-        const int32_t nb = tile % n_blocks;
-        const int32_t m0 = mb * 4;
-        const int32_t n0 = nb * kTileN;
-        const int32_t n1 = std::min(N, n0 + kTileN);
-        const int32_t m_cnt = std::min(4, M - m0);
-
-        if (m_cnt == 4) {
-            const int8_t* xq0 = a_qs + static_cast<std::size_t>(m0) * W.padded_in_dim;
-            const int8_t* xq1 = xq0 + W.padded_in_dim;
-            const int8_t* xq2 = xq1 + W.padded_in_dim;
-            const int8_t* xq3 = xq2 + W.padded_in_dim;
-
-            const float* xs0 = a_sc + static_cast<std::size_t>(m0) * groups_per_row;
-            const float* xs1 = xs0 + groups_per_row;
-            const float* xs2 = xs1 + groups_per_row;
-            const float* xs3 = xs2 + groups_per_row;
-
-            float* c0 = C + static_cast<std::size_t>(m0) * N;
-            float* c1 = c0 + N;
-            float* c2 = c1 + N;
-            float* c3 = c2 + N;
-
-            for (int32_t r = n0; r < n1; ++r) {
-                const int8_t* w_q = wq_base + static_cast<std::size_t>(r) * W.padded_in_dim;
-                const float*  w_s = ws_base + static_cast<std::size_t>(r) * groups_per_row;
-
-                __m256 acc0 = _mm256_setzero_ps();
-                __m256 acc1 = _mm256_setzero_ps();
-                __m256 acc2 = _mm256_setzero_ps();
-                __m256 acc3 = _mm256_setzero_ps();
-
-                for (int32_t g = 0; g < groups_per_row; ++g) {
-                    const int32_t off = g * kQ8GroupSize;
-                    const __m256i vw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_q + off));
-                    const __m256i abs_w = _mm256_sign_epi8(vw, vw);
-                    const float ws = w_s[g];
-
-                    const __m256i vx0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq0 + off));
-                    const __m256i vx1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq1 + off));
-                    const __m256i vx2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq2 + off));
-                    const __m256i vx3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq3 + off));
-
-                    const __m256 f0 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(vx0, vw)), ones16));
-                    const __m256 f1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(vx1, vw)), ones16));
-                    const __m256 f2 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(vx2, vw)), ones16));
-                    const __m256 f3 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(vx3, vw)), ones16));
-
-                    acc0 = _mm256_fmadd_ps(f0, _mm256_set1_ps(ws * xs0[g]), acc0);
-                    acc1 = _mm256_fmadd_ps(f1, _mm256_set1_ps(ws * xs1[g]), acc1);
-                    acc2 = _mm256_fmadd_ps(f2, _mm256_set1_ps(ws * xs2[g]), acc2);
-                    acc3 = _mm256_fmadd_ps(f3, _mm256_set1_ps(ws * xs3[g]), acc3);
-                }
-
-                c0[r] = hsum_avx2_q(acc0);
-                c1[r] = hsum_avx2_q(acc1);
-                c2[r] = hsum_avx2_q(acc2);
-                c3[r] = hsum_avx2_q(acc3);
-            }
-        } else {
-            for (int32_t m = m0; m < M; ++m) {
-                const int8_t* x_q = a_qs + static_cast<std::size_t>(m) * W.padded_in_dim;
-                const float*  x_s = a_sc + static_cast<std::size_t>(m) * groups_per_row;
-                float* c_row = C + static_cast<std::size_t>(m) * N;
-                for (int32_t r = n0; r < n1; ++r) {
-                    c_row[r] = q8_dot_1row_avx2(
-                        wq_base + static_cast<std::size_t>(r) * W.padded_in_dim,
-                        ws_base + static_cast<std::size_t>(r) * groups_per_row,
-                        x_q, x_s, groups_per_row);
-                }
-            }
-        }
-    }
+    quantize_rows_q8_0_avx2(A, M, W.in_dim, W.padded_in_dim, a_qs, a_sc);
+    gemm_q8_0_prequant_avx2(C, a_qs, a_sc, W, M);
 }
 
 } // namespace mini_infer

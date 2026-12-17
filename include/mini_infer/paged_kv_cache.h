@@ -15,15 +15,23 @@ struct SequenceKVTable {
 };
 
 struct KVTelemetry {
-    int32_t total_blocks       = 0;
-    int32_t free_blocks        = 0;
-    int32_t used_blocks        = 0;
-    int32_t active_sequences   = 0;
-    int32_t cow_copies         = 0;
-    std::size_t allocated_bytes = 0;
-    std::size_t active_bytes    = 0;
+    int32_t total_blocks                   = 0;
+    int32_t free_blocks                    = 0;
+    int32_t used_blocks                    = 0;
+    int32_t active_sequences               = 0;
+    int32_t cow_copies                     = 0;
+    std::size_t allocated_bytes            = 0;
+    std::size_t active_bytes               = 0; // physical_active_bytes (never > allocated_bytes)
+    std::size_t physical_used_slots        = 0;
+    std::size_t physical_active_bytes      = 0;
+    double physical_utilization            = 0.0; // physical_active_bytes / allocated_bytes (always <= 1.0)
+    std::size_t logical_tokens             = 0;
+    std::size_t logical_active_bytes       = 0;
+    int32_t logical_blocks_without_sharing = 0;
+    int32_t prefix_sharing_saved_blocks    = 0;
+    std::size_t prefix_sharing_saved_bytes = 0;
     std::size_t contiguous_worst_case_bytes = 0;
-    double memory_utilization  = 0.0;
+    double memory_utilization              = 0.0; // alias of physical_utilization (always <= 1.0)
 };
 
 /**
@@ -69,6 +77,10 @@ public:
     int32_t free_blocks() const noexcept { return static_cast<int32_t>(free_list_.size()); }
     int32_t block_size() const noexcept { return block_size_; }
     int32_t cow_copy_count() const noexcept { return cow_copies_; }
+    std::size_t bytes_per_block() const noexcept { return block_stride_floats() * sizeof(float); }
+    std::size_t bytes_per_token() const noexcept {
+        return static_cast<std::size_t>(n_layers_) * 2 * kv_dim_ * sizeof(float);
+    }
 
     KVTelemetry telemetry() const;
 
@@ -87,7 +99,29 @@ public:
         ArenaAllocator* scratch = nullptr,
         int32_t attend_len = -1) const;
 
+    /**
+     * Computes GQA PagedAttention decode across a batch of B sequences in parallel over (b, h).
+     * `Q`:   [B, n_heads * head_dim]
+     * `Out`: [B, n_heads * head_dim]
+     */
+    void paged_attention_batch_decode(
+        const std::vector<int32_t>& seq_ids,
+        int32_t layer,
+        const float* Q,
+        float* Out,
+        bool use_avx2 = true,
+        ArenaAllocator* scratch = nullptr) const;
+
 private:
+    void compute_head_attention(
+        const SequenceKVTable& tbl,
+        int32_t layer,
+        int32_t head,
+        int32_t len,
+        const float* qh,
+        float* scores_buf,
+        float* oh,
+        bool use_avx2) const;
     int32_t alloc_physical_block();
     void    release_physical_block(int32_t phys_block);
     std::size_t block_stride_floats() const noexcept;

@@ -205,3 +205,31 @@ code.todo            INFO   0 TODO/FIXME/stub markers
 docs.progress        PASS   updated 0.0 h ago
 tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 2, deleted test files: 0
 ```
+
+---
+
+## Phase 6 — Batched Decode GEMM + Continuous Batching + Paged KV 守恒与 CoW 前缀共享
+
+- **完成内容**：
+  1. **修复 P1（小 Batch GEMM 二维/L1 复用分块与核融合）**：
+     - 重构 [avx2_kernels.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/ops/avx2_kernels.cpp) `gemm_fp32_avx2` 与 [quant_kernels.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/ops/quant_kernels.cpp) `gemm_q8_0_prequant_avx2`，采用 `nb` 外层 + `kTileN = 16` L1 复用分块与 `dynamic` 均衡调度，使权重每个 decode step 仅从 DRAM 流式读取 1 遍并在 L1 内复用跨 batch 激活行；同时新增融合核 `gemm_q8_0_qkv_prequant_avx2` 与 `gemm_q8_0_gate_up_swiglu_prequant_avx2`（[kernels.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/kernels.h)），将单层 OpenMP 屏障削减至 4 次并免除 `HB2` 往返读写。
+  2. **修复 P2（物理 KV 守恒遥测）与并行 `paged_attention_batch_decode`**：
+     - 升级 [paged_kv_cache.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/paged_kv_cache.h) / [paged_kv_cache.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/kv_cache/paged_kv_cache.cpp) `KVTelemetry`：严格按物理块去重统计 `physical_used_slots` 与 `physical_utilization`（恒满足 `<= 1.0`），并与 `logical_tokens` / `prefix_sharing_saved_blocks` 分离；实现跨 `(b, h)` OpenMP 并行的 `paged_attention_batch_decode`（与单序列复用了 `compute_head_attention` 辅助函数）。
+  3. **真 Batched Decode 与前缀共享调度器**：
+     - 在 [llama_model.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/llama_model.h) / [llama_model.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/model/llama_model.cpp) 实现 `LlamaModel::forward_batch_decode`，合并活跃序列的 QKV、O、Gate/Up/Down 及 `151,936 × 896` `lm_head` 为单步 Batched GEMM，并对 `INT8` 后端复用单次量化激活。
+     - 升级 [scheduler.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/scheduler.h) / [scheduler.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/engine/scheduler.cpp)：将 `ContinuousBatchScheduler::step` 与 `run_static_batch_baseline` 全部接入 `forward_batch_decode`，新增 `register_shared_prefix` / `clear_shared_prefix` 支持公共前缀一次 prefill 后零拷贝 `fork_sequence` + 增量 suffix prefill + 尾块 CoW 隔离。
+  4. **单测与 Gate 1–4 真实模型验证套件**：
+     - 在 [test_all.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/tests/test_all.cpp) 新增 `test_paged_kv_telemetry_conservation` 与 `test_batched_decode_and_scheduler_parity`（`12/12` 全部通过）。
+     - 新增 [bench_phase6.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/benchmarks/bench_phase6.cpp)（[CMakeLists.txt](file:///d:/Antigravity%20IDE/Code/mini-infer/CMakeLists.txt) `mini_infer_phase6`）与 [verify_phase6.py](file:///d:/Antigravity%20IDE/Code/mini-infer/tools/verify_phase6.py)，全量基于真实 24 层 `Qwen2.5-0.5B-Instruct` 实测 Gates 1–4 并输出 `build/bench_phase6.json`。
+- **Phase 6 Gate 实测证据（`Qwen2.5-0.5B-Instruct`, `build/bench_phase6.json`）**：
+  - **Gate 1（`N=10` 异构并发等价性）**：`Q8_0` 与 `FP32` 均 **`10/10` 逐 token 完全一致**（含共享前缀 CoW 拷贝 `6` 次、紧缩 KV 抢占重算 `4` 次、节省峰值物理块 `15` 块、峰值物理利用率 `0.9653 <= 1.0`、零 KV 块泄漏）。
+  - **Gate 2A（Batched Decode GEMM 扩展曲线，`ctx=128`, `threads=12`）**：
+    - `B=1`：`52.49 tok/s` (`1.00x`)
+    - `B=2`：`103.05 tok/s` vs 串行 GEMV `50.94 tok/s` (**`2.02x`**)
+    - `B=4`：`181.49 tok/s` vs 串行 `53.01 tok/s` (**`3.42x`**)
+    - `B=8`：`238.00 tok/s` vs 串行 `50.65 tok/s` (**`4.70x`**)
+    - `B=16`：`209.49 tok/s` vs 串行 `48.81 tok/s` (**`4.29x`**)
+  - **Gate 2B（Continuous vs Static Batching，12 条短长混合请求，`bs=4`）**：Static `41.12 tok/s` (`avg TTFT = 2083.10 ms`, `120` 步) → Continuous **`60.87 tok/s`** (**`1.48x` 吞吐**, `avg TTFT = 1440.24 ms` / **`1.45x` TTFT 加速**, `65` 步)。
+  - **Gate 3（固定 `64 MB` KV 内存池并发容量）**：对比连续预分配 (`max_seq_len=2048` 仅可承载 `1` 条并发)，`PagedKVCacheManager` (`block_size=16`, `170` blocks) 稳定同时服务 **`16` 条并发请求（`16.0x` 容量）**，峰值占 `128/170` 块，物理利用率 `1.0000`（`0` 抢占）。
+  - **Gate 4（`180` tokens 公共系统前缀 × 8 请求 Prefix Sharing + CoW）**：输出 **`100%` 一致**；峰值物理块从 `104` 降至 `28`（节省 `88` 块 / **`84.62%` KV 显存节省**，`cow_copies = 8`，物理利用率 `0.9375`），平均 TTFT 从 `4810.01 ms` 降至 **`476.82 ms`（`10.09x` 加速）**。
+

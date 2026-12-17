@@ -273,21 +273,117 @@ KVTelemetry PagedKVCacheManager::telemetry() const {
     t.active_sequences = static_cast<int32_t>(seq_tables_.size());
     t.cow_copies = cow_copies_;
 
-    const std::size_t block_bytes = block_stride_floats() * sizeof(float);
+    const std::size_t block_bytes = bytes_per_block();
+    const std::size_t token_bytes = bytes_per_token();
     t.allocated_bytes = static_cast<std::size_t>(t.used_blocks) * block_bytes;
 
-    std::size_t total_tokens_stored = 0;
+    // Deduplicate physical blocks so prefix-shared slots are counted once (conservation: physical_utilization <= 1.0).
+    std::vector<int32_t> max_slots(static_cast<std::size_t>(num_blocks_), 0);
+    std::size_t logical_tokens = 0;
+    int32_t logical_blocks = 0;
+
     for (const auto& kv : seq_tables_) {
-        total_tokens_stored += static_cast<std::size_t>(kv.second.seq_len);
+        const SequenceKVTable& tbl = kv.second;
+        logical_tokens += static_cast<std::size_t>(tbl.seq_len);
+        if (tbl.seq_len > 0) {
+            logical_blocks += (tbl.seq_len + block_size_ - 1) / block_size_;
+        }
+        for (std::size_t lb = 0; lb < tbl.block_ids.size(); ++lb) {
+            const int32_t phys = tbl.block_ids[lb];
+            const int32_t rem = tbl.seq_len - static_cast<int32_t>(lb) * block_size_;
+            const int32_t used = (rem > 0) ? std::min(block_size_, rem) : 0;
+            if (phys >= 0 && phys < num_blocks_) {
+                if (used > max_slots[phys]) {
+                    max_slots[phys] = used;
+                }
+            }
+        }
     }
-    const std::size_t token_bytes = static_cast<std::size_t>(n_layers_) * 2 * kv_dim_ * sizeof(float);
-    t.active_bytes = total_tokens_stored * token_bytes;
+
+    std::size_t physical_slots = 0;
+    for (int32_t s : max_slots) {
+        physical_slots += static_cast<std::size_t>(s);
+    }
+
+    t.physical_used_slots = physical_slots;
+    t.physical_active_bytes = physical_slots * token_bytes;
+    t.active_bytes = t.physical_active_bytes;
+    t.physical_utilization = (t.allocated_bytes > 0)
+        ? (static_cast<double>(t.physical_active_bytes) / static_cast<double>(t.allocated_bytes))
+        : 0.0;
+    t.memory_utilization = t.physical_utilization;
+
+    t.logical_tokens = logical_tokens;
+    t.logical_active_bytes = logical_tokens * token_bytes;
+    t.logical_blocks_without_sharing = logical_blocks;
+    t.prefix_sharing_saved_blocks = std::max(0, logical_blocks - t.used_blocks);
+    t.prefix_sharing_saved_bytes = static_cast<std::size_t>(t.prefix_sharing_saved_blocks) * block_bytes;
     t.contiguous_worst_case_bytes =
         static_cast<std::size_t>(t.active_sequences) * cfg_.max_seq_len * token_bytes;
-    t.memory_utilization = (t.allocated_bytes > 0)
-        ? (static_cast<double>(t.active_bytes) / static_cast<double>(t.allocated_bytes))
-        : 1.0;
     return t;
+}
+
+void PagedKVCacheManager::compute_head_attention(
+    const SequenceKVTable& tbl,
+    int32_t layer,
+    int32_t head,
+    int32_t len,
+    const float* qh,
+    float* scores,
+    float* oh,
+    bool use_avx2) const {
+    const int32_t kv_mul = cfg_.kv_mul();
+    const int32_t kv_h = head / kv_mul;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
+
+    int32_t t = 0;
+    for (std::size_t lb = 0; lb < tbl.block_ids.size() && t < len; ++lb) {
+        const int32_t phys_blk = tbl.block_ids[lb];
+        const int32_t tokens_in_blk = std::min(block_size_, len - t);
+        const float* k_base = k_slot_ptr(layer, phys_blk, 0);
+
+        for (int32_t off = 0; off < tokens_in_blk; ++off) {
+            const float* kh = k_base + static_cast<std::size_t>(off) * kv_dim_ + kv_h * head_dim_;
+            float dot = 0.0f;
+            if (use_avx2) {
+                dot = dot_fp32_avx2(qh, kh, head_dim_);
+            } else {
+                for (int32_t d = 0; d < head_dim_; ++d) {
+                    dot += qh[d] * kh[d];
+                }
+            }
+            scores[t + off] = dot * scale;
+        }
+        t += tokens_in_blk;
+    }
+
+    if (use_avx2) {
+        softmax_avx2(scores, len);
+    } else {
+        softmax_naive(scores, len);
+    }
+
+    std::memset(oh, 0, static_cast<std::size_t>(head_dim_) * sizeof(float));
+
+    t = 0;
+    for (std::size_t lb = 0; lb < tbl.block_ids.size() && t < len; ++lb) {
+        const int32_t phys_blk = tbl.block_ids[lb];
+        const int32_t tokens_in_blk = std::min(block_size_, len - t);
+        const float* v_base = v_slot_ptr(layer, phys_blk, 0);
+
+        for (int32_t off = 0; off < tokens_in_blk; ++off) {
+            const float weight = scores[t + off];
+            const float* vh = v_base + static_cast<std::size_t>(off) * kv_dim_ + kv_h * head_dim_;
+            if (use_avx2) {
+                fmadd_vec_avx2(oh, vh, weight, head_dim_);
+            } else {
+                for (int32_t d = 0; d < head_dim_; ++d) {
+                    oh[d] += vh[d] * weight;
+                }
+            }
+        }
+        t += tokens_in_blk;
+    }
 }
 
 void PagedKVCacheManager::paged_attention_decode(
@@ -305,10 +401,6 @@ void PagedKVCacheManager::paged_attention_decode(
         return;
     }
 
-    const int32_t n_heads = cfg_.n_heads;
-    const int32_t kv_mul = cfg_.kv_mul();
-    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
-
     ArenaScope scope(scratch);
     std::vector<float> fallback_scores;
     float* scores = nullptr;
@@ -319,62 +411,78 @@ void PagedKVCacheManager::paged_attention_decode(
         scores = fallback_scores.data();
     }
 
+    const int32_t n_heads = cfg_.n_heads;
     for (int32_t h = 0; h < n_heads; ++h) {
-        const float* qh = q + h * head_dim_;
-        const int32_t kv_h = h / kv_mul;
+        compute_head_attention(
+            tbl, layer, h, len,
+            q + static_cast<std::size_t>(h) * head_dim_,
+            scores,
+            out + static_cast<std::size_t>(h) * head_dim_,
+            use_avx2);
+    }
+}
 
-        // 1. Compute attention scores across non-contiguous physical blocks
-        int32_t t = 0;
-        for (std::size_t lb = 0; lb < tbl.block_ids.size() && t < len; ++lb) {
-            const int32_t phys_blk = tbl.block_ids[lb];
-            const int32_t tokens_in_blk = std::min(block_size_, len - t);
-            const float* k_base = k_slot_ptr(layer, phys_blk, 0);
+void PagedKVCacheManager::paged_attention_batch_decode(
+    const std::vector<int32_t>& seq_ids,
+    int32_t layer,
+    const float* Q,
+    float* Out,
+    bool use_avx2,
+    ArenaAllocator* scratch) const {
+    const int32_t B = static_cast<int32_t>(seq_ids.size());
+    if (B <= 0) return;
 
-            for (int32_t off = 0; off < tokens_in_blk; ++off) {
-                const float* kh = k_base + static_cast<std::size_t>(off) * kv_dim_ + kv_h * head_dim_;
-                float dot = 0.0f;
-                if (use_avx2) {
-                    dot = dot_fp32_avx2(qh, kh, head_dim_);
-                } else {
-                    for (int32_t d = 0; d < head_dim_; ++d) {
-                        dot += qh[d] * kh[d];
-                    }
-                }
-                scores[t + off] = dot * scale;
-            }
-            t += tokens_in_blk;
+    const int32_t n_heads = cfg_.n_heads;
+    const int32_t q_dim = n_heads * head_dim_;
+
+    // Stack fast-path up to 64 sequences to avoid heap allocations in steady-state batching.
+    const SequenceKVTable* stack_tables[64];
+    std::vector<const SequenceKVTable*> heap_tables;
+    const SequenceKVTable** tables = stack_tables;
+    if (B > 64) {
+        heap_tables.resize(B);
+        tables = heap_tables.data();
+    }
+
+    int32_t max_len = 0;
+    for (int32_t b = 0; b < B; ++b) {
+        tables[b] = &get_table(seq_ids[b]);
+        if (tables[b]->seq_len > max_len) {
+            max_len = tables[b]->seq_len;
         }
+    }
 
-        // 2. Numerically stable softmax
-        if (use_avx2) {
-            softmax_avx2(scores, len);
-        } else {
-            softmax_naive(scores, len);
+    if (max_len <= 0) {
+        std::memset(Out, 0, static_cast<std::size_t>(B) * q_dim * sizeof(float));
+        return;
+    }
+
+    ArenaScope scope(scratch);
+    const std::size_t total_scores = static_cast<std::size_t>(B) * n_heads * max_len;
+    std::vector<float> fallback_scores;
+    float* all_scores = nullptr;
+    if (scratch) {
+        all_scores = scratch->alloc_aligned<float>(total_scores);
+    } else {
+        fallback_scores.resize(total_scores);
+        all_scores = fallback_scores.data();
+    }
+
+    const int32_t total_bh = B * n_heads;
+#pragma omp parallel for schedule(guided) if (total_bh >= 4)
+    for (int32_t bh = 0; bh < total_bh; ++bh) {
+        const int32_t b = bh / n_heads;
+        const int32_t h = bh % n_heads;
+        const SequenceKVTable* tbl = tables[b];
+        const int32_t len = tbl->seq_len;
+        float* oh = Out + static_cast<std::size_t>(b) * q_dim + static_cast<std::size_t>(h) * head_dim_;
+        if (len <= 0) {
+            std::memset(oh, 0, static_cast<std::size_t>(head_dim_) * sizeof(float));
+            continue;
         }
-
-        // 3. Weighted accumulation of V across physical blocks
-        float* oh = out + h * head_dim_;
-        std::memset(oh, 0, static_cast<std::size_t>(head_dim_) * sizeof(float));
-
-        t = 0;
-        for (std::size_t lb = 0; lb < tbl.block_ids.size() && t < len; ++lb) {
-            const int32_t phys_blk = tbl.block_ids[lb];
-            const int32_t tokens_in_blk = std::min(block_size_, len - t);
-            const float* v_base = v_slot_ptr(layer, phys_blk, 0);
-
-            for (int32_t off = 0; off < tokens_in_blk; ++off) {
-                const float weight = scores[t + off];
-                const float* vh = v_base + static_cast<std::size_t>(off) * kv_dim_ + kv_h * head_dim_;
-                if (use_avx2) {
-                    fmadd_vec_avx2(oh, vh, weight, head_dim_);
-                } else {
-                    for (int32_t d = 0; d < head_dim_; ++d) {
-                        oh[d] += vh[d] * weight;
-                    }
-                }
-            }
-            t += tokens_in_blk;
-        }
+        const float* qh = Q + static_cast<std::size_t>(b) * q_dim + static_cast<std::size_t>(h) * head_dim_;
+        float* scores = all_scores + static_cast<std::size_t>(bh) * max_len;
+        compute_head_attention(*tbl, layer, h, len, qh, scores, oh, use_avx2);
     }
 }
 

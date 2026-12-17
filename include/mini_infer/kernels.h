@@ -120,4 +120,38 @@ void gemv_q8_0_gate_up_swiglu_avx2(
     const float* x,
     ArenaAllocator* scratch = nullptr);
 
+void quantize_rows_q8_0_avx2(
+    const float* A,
+    int32_t M,
+    int32_t K,
+    int32_t padded_k,
+    int8_t* out_qs,
+    float* out_sc);
+
+void gemm_q8_0_prequant_avx2(
+    float* C,
+    const int8_t* a_qs,
+    const float* a_sc,
+    const QuantizedMatrixQ8& W,
+    int32_t M);
+
+void gemm_q8_0_qkv_prequant_avx2(
+    float* Q,
+    float* K,
+    float* V,
+    const int8_t* a_qs,
+    const float* a_sc,
+    const QuantizedMatrixQ8& wq,
+    const QuantizedMatrixQ8& wk,
+    const QuantizedMatrixQ8& wv,
+    int32_t M);
+
+void gemm_q8_0_gate_up_swiglu_prequant_avx2(
+    float* HB,
+    const int8_t* a_qs,
+    const float* a_sc,
+    const QuantizedMatrixQ8& w_gate,
+    const QuantizedMatrixQ8& w_up,
+    int32_t M);
+
 } // namespace mini_infer

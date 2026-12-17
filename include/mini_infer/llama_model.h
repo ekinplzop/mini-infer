@@ -103,6 +103,19 @@ public:
         float* logits_out);
 
     /**
+     * Runs one autoregressive decode step across B active sequences in parallel.
+     * Linear projections (Q/K/V, O, Gate/Up/Down, lm_head) execute as single Batched GEMMs
+     * so model weights are read once per step across the whole batch.
+     * `logits_out`: [B, vocab_size]
+     */
+    bool forward_batch_decode(
+        const std::vector<int32_t>& seq_ids,
+        const std::vector<int32_t>& tokens,
+        const std::vector<int32_t>& positions,
+        PagedKVCacheManager& kv_cache,
+        float* logits_out);
+
+    /**
      * Runs a batched prefill over `tokens` starting at `start_pos` for `seq_id`.
      * Uses batched GEMM for linear projections and computes logits for the final token.
      * If `dump_dir` is non-empty, writes embedding.bin, layer_XX.bin, final_norm.bin, and logits.bin.

@@ -26,14 +26,17 @@ struct InferenceRequest {
 };
 
 struct BatchRunMetrics {
-    int32_t completed_requests     = 0;
-    int32_t total_generated_tokens = 0;
-    int32_t total_steps            = 0;
-    int32_t total_preemptions      = 0;
-    double  elapsed_ms             = 0.0;
-    double  throughput_tok_s       = 0.0;
-    double  avg_ttft_ms            = 0.0;
-    double  avg_latency_ms         = 0.0;
+    int32_t completed_requests        = 0;
+    int32_t total_generated_tokens    = 0;
+    int32_t total_steps               = 0;
+    int32_t total_preemptions         = 0;
+    int32_t peak_used_blocks          = 0;
+    int32_t peak_saved_blocks         = 0;
+    double  peak_physical_utilization = 0.0;
+    double  elapsed_ms                = 0.0;
+    double  throughput_tok_s          = 0.0;
+    double  avg_ttft_ms               = 0.0;
+    double  avg_latency_ms            = 0.0;
 };
 
 /**
@@ -48,7 +51,20 @@ public:
     bool has_pending() const noexcept;
 
     /**
-     * Executes one iteration step (admit waiting requests + prefill + decode running requests).
+     * Prefills a shared system prompt prefix once into `kv_cache` under `prefix_seq_id` (< 0).
+     * Subsequent admitted requests starting with `prefix_tokens` zero-copy fork shared blocks
+     * and only prefill their unique suffix (triggering CoW on partial tail blocks when needed).
+     */
+    bool register_shared_prefix(
+        const std::vector<int32_t>& prefix_tokens,
+        LlamaModel& model,
+        PagedKVCacheManager& kv_cache,
+        int32_t prefix_seq_id = -1);
+    void clear_shared_prefix(PagedKVCacheManager& kv_cache);
+    bool has_shared_prefix() const noexcept { return has_shared_prefix_; }
+
+    /**
+     * Executes one iteration step (admit waiting requests + prefill + batched decode running requests).
      */
     void step(LlamaModel& model, PagedKVCacheManager& kv_cache, Sampler& sampler);
 
@@ -72,6 +88,10 @@ private:
     std::vector<InferenceRequest> running_;
     std::vector<InferenceRequest> finished_;
     std::vector<float> logits_buf_;
+
+    bool has_shared_prefix_ = false;
+    int32_t prefix_seq_id_  = -1;
+    std::vector<int32_t> shared_prefix_tokens_;
 };
 
 /**

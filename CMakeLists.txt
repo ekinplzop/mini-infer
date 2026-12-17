@@ -49,3 +49,6 @@ target_link_libraries(mini_infer_tests PRIVATE mini_infer_core)
 
 add_executable(mini_infer_bench benchmarks/bench_engine.cpp)
 target_link_libraries(mini_infer_bench PRIVATE mini_infer_core)
+
+add_executable(mini_infer_phase6 benchmarks/bench_phase6.cpp)
+target_link_libraries(mini_infer_phase6 PRIVATE mini_infer_core)
