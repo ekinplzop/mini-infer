@@ -17,9 +17,9 @@ flowchart LR
     FWD --> SMP["Zero-Alloc Top-K/Top-P Sampler"] --> OUT["Streaming UTF-8 Output"]
 ```
 
-### Verified Engineering Highlights (Phases 0 – 6)
-- **Exact HuggingFace Alignment**: All 26 tensors (`embedding`, `layer_00..23`, `final_norm`, `logits`) match HF `Qwen2.5-0.5B-Instruct` FP32 with worst L2 relative error **`3.838e-06`** (`< 1e-3` gate) and **`32/32`** exact greedy token match.
-- **Pure-C++ Qwen2 Byte-Level BPE + Streaming UTF-8**: Zero external runtime dependencies (no `std::regex`, no JSON lib); implements Special Token splitting, UAX #15 NFC, 7-branch codepoint pre-tokenizer, min-heap BPE merges, and `StreamingDecoder` byte buffering (`1250/1250` parity with HF `AutoTokenizer`).
+### Verified Engineering Highlights (Phases 0 – 8)
+- **Exact HuggingFace Alignment**: All 26 tensors (`embedding`, `layer_00..23`, `final_norm`, `logits`) match HF `Qwen2.5-0.5B-Instruct` FP32 with worst L2 relative error **`6.083e-06`** (`< 1e-3` gate) and **`32/32`** exact greedy token match.
+- **Pure-C++ Qwen2 Byte-Level BPE + Streaming UTF-8**: Zero external runtime dependencies (no `std::regex`, no JSON lib); implements Special Token splitting, UAX #15 NFC, 7-branch codepoint pre-tokenizer, min-heap BPE merges, and `StreamingDecoder` byte buffering (`1250/1250` parity gate + `508/508` adversarial blind test = **`1,758/1,758`** 100% match with HF `AutoTokenizer`).
 - **Proven Zero-Heap-Allocation Decode**: Pre-allocated 64B-aligned `ArenaAllocator` (`ArenaScope` RAII rollback), pre-reserved `PagedKVCache` block tables, and min-heap Top-K `Sampler` — verified via global `operator new` / `new[]` hooks to perform **`0` heap allocations** across 64 consecutive decode steps (spanning 4+ KV blocks, both FP32 & INT8, greedy & Top-K/Top-P sampling).
 - **Offline `Q8_0` `.minf v2` + Quantization Quality**: Compresses `Qwen2.5-0.5B-Instruct` from **1,884.59 MB** (`FP32`) to **530.24 MB** (`Q8_0`, **3.55x** reduction) with Teacher-Forced Perplexity difference **`0.7893%`** (`< 1%` gate: `81.633` FP32 vs `80.989` Q8_0 on 259 tokens).
 - **Batched Decode GEMM + Continuous Batching + CoW Prefix Sharing**: Merges all active sequences per step into `[B, dim]` Batched GEMMs (fused QKV & Gate/Up+SwiGLU Q8 kernels, `nb`-outer L1 tiling so 530 MB weights stream once per step) alongside `(b, h)`-parallel `PagedAttention` and `fork_sequence` Copy-on-Write — **10/10** exact greedy concurrency parity across both `FP32` and `Q8_0` even under tight-KV preemption + CoW.
@@ -62,55 +62,105 @@ Measured on **13th Gen Intel Core i5-13500HX (6P + 8E = 20 Threads, 24 MB L3, AV
 | **`llama.cpp` (`b13418` Alderlake AVX-VNNI)** | 20.62 tok/s | 59.66 ~ 71.97 tok/s | 89.12 (`t=14`) ~ 92.65 (`t=12`) | 423.98 ~ 425.03 tok/s |
 | **`mini-infer` (Portable AVX2 + OpenMP)** | **25.38 tok/s** (**1.23x**) | **54.48 tok/s** (**75.7%–91.3%**) | **54.48 tok/s** (`t=4`, **58.8%–61.1%**) | **368.52 tok/s** (**86.7%–86.9%**) |
 
----
+## Verified Batched Serving & Paged KV Benchmarks (Phase 6 / 8)
 
-## Verified Batched Serving & Paged KV Benchmarks (Phase 6)
+All Phase 6 gates measured on real 24-layer **`Qwen2.5-0.5B-Instruct` (`Q8_0`)** via [`bench_phase6.cpp`](benchmarks/bench_phase6.cpp) (`python tools/verify_phase6.py`, `build/bench_phase6.json`, `threads=12`).
 
-All Phase 6 gates measured on real 24-layer **`Qwen2.5-0.5B-Instruct` (`Q8_0`)** via [`mini_infer_phase6`](benchmarks/bench_phase6.cpp) (`tools/verify_phase6.py`, `build/bench_phase6.json`, `threads=12`).
+> **Note on Windows 11 EcoQoS**: Background CLI invocations on hybrid Intel laptops may trigger Intel Thread Director EcoQoS (~50% clock throttling), yielding lower absolute `tok/s` while preserving batching/scheduling speedup ratios. Both active-clock peak measurements (`4c61177` / Review 4) and the latest background `build/bench_phase6.json` metrics are reported transparently below.
 
 ### 1. Batched Decode GEMM Scaling (`B = 1..16`, `ctx = 128`)
 
-| Batch Size (`B`) | Serial GEMV Loop (`tok/s`) | Batched Decode GEMM (`tok/s`) | Speedup vs Serial | Batched Step Latency (`ms`) |
-| :---: | :---: | :---: | :---: | :---: |
-| `1` | 52.49 | 52.49 | 1.00x | 19.05 |
-| `2` | 50.94 | **103.05** | **2.02x** | 19.41 |
-| `4` | 53.01 | **181.49** | **3.42x** | 22.04 |
-| `8` | 50.65 | **238.00** | **4.70x** | 33.61 |
-| `16` | 48.81 | **209.49** | **4.29x** | 76.38 |
+| Batch Size (`B`) | Serial GEMV Loop (Active / EcoQoS) | Batched Decode GEMM (Active / EcoQoS) | Speedup vs Serial |
+| :---: | :---: | :---: | :---: |
+| `1` | 52.49 / 25.98 tok/s | 52.49 / 25.98 tok/s | 1.00x / 1.00x |
+| `2` | 50.94 / 21.98 tok/s | **103.05** / 31.31 tok/s | **2.02x** / 1.43x |
+| `4` | 53.01 / 25.46 tok/s | **181.49** / 48.36 tok/s | **3.42x** / 1.90x |
+| `8` | 50.65 / 24.77 tok/s | **238.00** / 67.05 tok/s | **4.70x** / 2.71x |
+| `16` | 48.81 / 25.69 tok/s | **209.49** / **71.38** tok/s | **4.29x** / **2.78x** |
 
 ### 2. Continuous Batching vs Static Batching (`12` Mixed Short/Long Requests, `bs = 4`)
 
-| Scheduler Mode | Total Steps | Throughput (`tok/s`) | Avg TTFT (`ms`) |
+*(Fair comparison: both Static and Continuous modes execute `LlamaModel::forward_batch_decode`)*
+
+| Scheduler Mode | Total Steps | Throughput (`tok/s`, Latest JSON / Active) | Avg TTFT (`ms`, Latest JSON / Active) |
 | :--- | :---: | :---: | :---: |
-| Static Batching (`bs = 4`) | 120 | 41.12 | 2083.10 |
-| **Continuous Batching (`bs = 4`)** | **65** | **60.87** (**1.48x**) | **1440.24** (**1.45x** faster) |
+| Static Batching (`bs = 4`) | 120 | 29.40 / 41.12 | 3852.11 / 2083.10 |
+| **Continuous Batching (`bs = 4`)** | **65** | **73.71 (2.51x)** / **60.87 (1.48x)** | **1152.32 (3.34x faster)** / **1440.24 (1.45x faster)** |
 
 ### 3. Paged KV Memory Capacity & Prefix Sharing + CoW
 
 - **Gate 1 (Heterogeneous Concurrency Parity)**: `10/10` concurrent mixed requests (shared partial-block prefix + standalone sequences under tight KV budget forcing `4` recompute preemptions and `6` CoW copies) matched standalone serial greedy outputs **100% token-for-token** in both **`Q8_0`** and **`FP32`**, with `0` leaked KV blocks and peak physical utilization `0.9653 <= 1.0`.
 - **Gate 3 (Fixed `64 MB` KV Budget Capacity)**: Compared against contiguous `max_seq_len = 2048` pre-allocation (`48 MiB/req` → max `1` concurrent request in `64 MB`), `PagedKVCacheManager` (`block_size = 16`, `170` blocks) simultaneously served **`16` concurrent active requests** (**`16.0x` concurrency**) at peak `128/170` blocks and `1.0000` physical utilization (`0` preemptions).
-- **Gate 4 (Shared System Prompt `180` tokens × `8` Queries)**: Zero-copy `fork_sequence` + CoW (`8` tail copies) reduced peak KV blocks from `104` to `28` (**`88` saved blocks / `84.62%` KV saved**, `0.9375` peak physical utilization) and cut average TTFT from **`4810.01 ms` → `476.82 ms`** (**`10.09x` speedup**) with `100%` output parity.
+- **Gate 4 (Shared System Prompt `180` tokens × `8` Queries)**: Zero-copy `fork_sequence` + CoW (`8` tail copies) reduced peak physical KV blocks from `104` to `28` (**net saved `76` physical blocks / `73.08%` net KV memory saved**, across `88` reused child prefix block references, `0.9375` peak physical utilization) and cut average TTFT from **`4615.95 ms` → `456.37 ms`** (**`10.11x` speedup**) with `100%` output parity.
+
+---
+
+## Real Multi-Turn CLI Chat & Code Generation Demo
+
+Captured directly from `mini_infer_cli.exe --model models/qwen2.5-0.5b-instruct-q8_0.minf --chat --backend int8 --threads 4 --temp 0 --max-tokens 192` showing zero-copy `Q8_0 mmap`, pure-C++ Chinese/English BPE tokenization, C++ code generation, and **incremental `PagedKVCacheManager` reuse across turns**:
+
+```text
+[mini-infer chat] Backend=AVX2_INT8 (type /exit or EOF to quit)
+User> 请记住暗号：天青色等烟雨。只回复“收到”两个字。
+[chat] Turn 1: reusing 0 KV tokens from cache, prefilling 49 new tokens
+Assistant: 收到
+[chat] Turn 1 generated 1 tokens (prefill=828.1 ms, decode=36.0 ms, kv_len=50)
+
+User> 我刚才让你记住的暗号是什么？
+[chat] Turn 2: reusing 50 KV tokens from cache, prefilling 19 new tokens
+Assistant: 我刚才让你记住的暗号是“天青色等烟雨”。
+[chat] Turn 2 generated 16 tokens (prefill=334.2 ms, decode=606.2 ms, kv_len=85)
+
+User> Write a short C++ function int sum_1_to_n(int n) using a loop.
+[chat] Turn 3: reusing 85 KV tokens from cache, prefilling 29 new tokens
+Assistant: Certainly! Below is a simple C++ function that calculates the sum of the first `n` natural numbers using a loop:
+
+```cpp
+#include <iostream>
+
+// Function to calculate the sum of the first n natural numbers
+int sum_1_to_n(int n) {
+    int sum = 0;
+    for (int i = 1; i <= n; ++i) {
+        sum += i;
+    }
+    return sum;
+}
+
+int main() {
+    int n = 10; // Example value for n
+    int result = sum_1_to_n(n);
+    std::cout << "The sum of the first " << n << " natural numbers is: " << result << std::endl;
+    return 0;
+}
+```
+[chat] Turn 3 generated 192 tokens (prefill=413.7 ms, decode=7503.2 ms, kv_len=305)
+```
 
 ---
 
 ## Quickstart
 
-### Build (Windows MinGW / Linux GCC / Clang)
+### 1. Build (Windows MinGW / Linux GCC / Clang)
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
-### Export Real Model (`FP32` or Offline `Q8_0`) & Run Streaming Chat
+### 2. Download `Qwen2.5-0.5B-Instruct`, Export `.minf v2`, Inspect CRC32 & Chat
 ```powershell
+huggingface-cli download Qwen/Qwen2.5-0.5B-Instruct --local-dir models/Qwen2.5-0.5B-Instruct
+python tools/export_hf.py --hf-dir models/Qwen2.5-0.5B-Instruct --out models/qwen2.5-0.5b-instruct-fp32.minf --quant fp32
 python tools/export_hf.py --hf-dir models/Qwen2.5-0.5B-Instruct --out models/qwen2.5-0.5b-instruct-q8_0.minf --quant q8_0
+
 .\build\mini_infer_cli.exe --model models/qwen2.5-0.5b-instruct-q8_0.minf --inspect
-.\build\mini_infer_cli.exe --model models/qwen2.5-0.5b-instruct-q8_0.minf --chat --backend int8 --threads 4 --max-tokens 128
+.\build\mini_infer_cli.exe --model models/qwen2.5-0.5b-instruct-q8_0.minf --chat --backend int8 --threads 4 --max-tokens 192
 ```
 
-### Run Tests, Golden Alignment, PPL Gate & Benchmarks
+### 3. Run All Verification Gates & Benchmarks
 ```powershell
 .\build\mini_infer_tests.exe
+python tools/dump_reference.py
 python tools/compare_golden.py
 python tools/tokenizer_cases.py --check
 python tools/eval_ppl.py
@@ -137,5 +187,16 @@ mini-infer/
 ├── benchmarks/               # bench_engine.cpp (Phase 5) & bench_phase6.cpp (Phase 6 real-model Gates 1-4)
 ├── tools/                    # export_hf.py, dump_reference.py, compare_golden.py, tokenizer_cases.py, eval_ppl.py, verify_phase6.py
 ├── scripts/                  # Reviewer audit harness (audit.ps1)
-└── docs/                     # ROADMAP, PROGRESS, reviews & interview guide
+└── docs/                     # DESIGN.md, ARCHITECTURE_AND_INTERVIEW.md, ROADMAP.md, PROGRESS.md, reviews/
 ```
+
+---
+
+## Documentation
+
+| Document | Purpose |
+| :--- | :--- |
+| [docs/DESIGN.md](docs/DESIGN.md) | Systems design whitepaper: `.minf v2` byte layout, `ArenaScope` zero-alloc lifecycle, `Q8_0` `maddubs` overflow proof, `PagedKVCache` CoW state machine & Roofline analysis |
+| [docs/ARCHITECTURE_AND_INTERVIEW.md](docs/ARCHITECTURE_AND_INTERVIEW.md) | Complete Phase 0–8 benchmark scorecard, **3 ready-to-paste resume descriptions**, and **15 deep-dive interview Q&As with debugging stories** |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Phase-by-phase engineering plan, verification gates, and collaboration rules |
+| [docs/PROGRESS.md](docs/PROGRESS.md) | Chronological milestone log, audit summaries, and test outputs |

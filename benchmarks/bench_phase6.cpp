@@ -393,7 +393,7 @@ int main(int argc, char** argv) {
     const std::size_t bytes_per_token =
         static_cast<std::size_t>(model_q8->config().n_layers) * 2 * model_q8->config().kv_dim() * sizeof(float);
     const std::size_t block_bytes = 16ULL * bytes_per_token;
-    const int32_t blocks_in_64mb = static_cast<int32_t>(kBudgetBytes / block_bytes); // 166 blocks = 62.25 MiB <= 64 MiB
+    const int32_t blocks_in_64mb = static_cast<int32_t>(kBudgetBytes / block_bytes); // 170 blocks = 63.75 MiB <= 64 MiB
     const std::size_t contiguous_seq_bytes = static_cast<std::size_t>(kBaselineCtxLen) * bytes_per_token;
     const int32_t contiguous_max_concurrency = static_cast<int32_t>(kBudgetBytes / contiguous_seq_bytes);
 
@@ -403,7 +403,7 @@ int main(int argc, char** argv) {
         InferenceRequest r;
         r.req_id = 500 + i;
         r.prompt_tokens.assign(64, 760 + (i % 10));
-        r.max_new_tokens = 64; // 64 + 64 = 128 tokens = 8 blocks/req -> 16 * 8 = 128 blocks <= 166
+        r.max_new_tokens = 64; // 64 + 64 = 128 tokens = 8 blocks/req -> 16 * 8 = 128 blocks <= 170
         r.eos_token_id = -1;
         cap_reqs.push_back(std::move(r));
     }
@@ -476,18 +476,22 @@ int main(int argc, char** argv) {
         if (map_no_ps[r.req_id] != map_ps[r.req_id]) g4_parity = false;
     }
 
-    const int32_t g4_logical_blocks_peak = m_no_ps.peak_used_blocks;
-    const double kv_mem_saved_pct = (g4_logical_blocks_peak > 0)
-        ? (100.0 * static_cast<double>(m_ps.peak_saved_blocks) / static_cast<double>(g4_logical_blocks_peak))
+    const int32_t g4_peak_no_sharing = m_no_ps.peak_used_blocks;
+    const int32_t g4_peak_with_sharing = m_ps.peak_used_blocks;
+    const int32_t g4_net_saved_blocks = std::max<int32_t>(0, g4_peak_no_sharing - g4_peak_with_sharing);
+    const int32_t g4_reused_prefix_refs = m_ps.peak_saved_blocks;
+    const double kv_mem_saved_pct = (g4_peak_no_sharing > 0)
+        ? (100.0 * static_cast<double>(g4_net_saved_blocks) / static_cast<double>(g4_peak_no_sharing))
         : 0.0;
     const double ttft_speedup = (m_ps.avg_ttft_ms > 0.0) ? (m_no_ps.avg_ttft_ms / m_ps.avg_ttft_ms) : 1.0;
 
     std::cout << "  prefix_tokens=" << long_prefix.size()
               << " | parity=" << (g4_parity ? "PASS" : "FAIL")
-              << " | blocks_without_sharing=" << g4_logical_blocks_peak
-              << " | blocks_with_sharing=" << m_ps.peak_used_blocks
-              << " | saved_blocks=" << m_ps.peak_saved_blocks
-              << " (" << std::setprecision(2) << kv_mem_saved_pct << "% KV saved)"
+              << " | blocks_without_sharing=" << g4_peak_no_sharing
+              << " | blocks_with_sharing=" << g4_peak_with_sharing
+              << " | net_saved_blocks=" << g4_net_saved_blocks
+              << " (" << std::setprecision(2) << kv_mem_saved_pct << "% net KV saved, "
+              << g4_reused_prefix_refs << " reused prefix block refs)"
               << " | cow_copies=" << g4_cow_copies
               << " | avg_ttft: " << m_no_ps.avg_ttft_ms << " -> " << m_ps.avg_ttft_ms
               << " ms (" << ttft_speedup << "x)\n";
@@ -555,9 +559,11 @@ int main(int argc, char** argv) {
     jf << "    \"parity_passed\": " << (g4_parity ? "true" : "false") << ",\n";
     jf << "    \"shared_prefix_tokens\": " << long_prefix.size() << ",\n";
     jf << "    \"num_queries\": " << g4_reqs.size() << ",\n";
-    jf << "    \"peak_blocks_no_sharing\": " << g4_logical_blocks_peak << ",\n";
-    jf << "    \"peak_blocks_with_sharing\": " << m_ps.peak_used_blocks << ",\n";
-    jf << "    \"saved_blocks\": " << m_ps.peak_saved_blocks << ",\n";
+    jf << "    \"peak_blocks_no_sharing\": " << g4_peak_no_sharing << ",\n";
+    jf << "    \"peak_blocks_with_sharing\": " << g4_peak_with_sharing << ",\n";
+    jf << "    \"saved_blocks\": " << g4_net_saved_blocks << ",\n";
+    jf << "    \"net_saved_blocks\": " << g4_net_saved_blocks << ",\n";
+    jf << "    \"reused_prefix_block_refs\": " << g4_reused_prefix_refs << ",\n";
     jf << "    \"kv_memory_saved_pct\": " << std::setprecision(3) << kv_mem_saved_pct << ",\n";
     jf << "    \"cow_copies\": " << g4_cow_copies << ",\n";
     jf << "    \"no_sharing_avg_ttft_ms\": " << m_no_ps.avg_ttft_ms << ",\n";

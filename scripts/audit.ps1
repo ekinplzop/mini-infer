@@ -105,6 +105,17 @@ if (Test-Path "tools/tokenizer_cases.py") {
     Add-Result "golden.tokenizer" $(if ($rc -eq 0) { 'PASS' } else { 'FAIL' }) "exit $rc"
 } else { Add-Result "golden.tokenizer" "TODO" "tools/tokenizer_cases.py not present (Phase 4 gate)" }
 
+if (Test-Path "tools/verify_phase6.py") {
+    if (Test-Path "build/bench_phase6.json") {
+        $p6log = Join-Path $BuildDir "phase6.log"
+        $rc = Run-Logged "python tools/verify_phase6.py --check-only" $p6log
+        Get-Content $p6log -Tail 12 | ForEach-Object { Write-Host $_ }
+        Add-Result "golden.phase6" $(if ($rc -eq 0) { 'PASS' } else { 'FAIL' }) "exit $rc, see $p6log"
+    } else {
+        Add-Result "golden.phase6" "INFO" "build/bench_phase6.json not generated (run python tools/verify_phase6.py)"
+    }
+}
+
 # ---------------------------------------------------------------- Red flags
 Section "Red-flag scan"
 $goldenPassed = @($summary | Where-Object { $_.Check -eq 'golden.hf' -and $_.Status -eq 'PASS' }).Count -gt 0

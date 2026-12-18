@@ -104,7 +104,12 @@ def main() -> int:
     check(g4.get("parity_passed") is True, "Gate 4 prefix sharing output parity passed")
     check(g4.get("shared_prefix_tokens", 0) >= 128,
           f"Gate 4 shared prefix length {g4.get('shared_prefix_tokens', 0)} >= 128 tokens")
-    check(g4.get("saved_blocks", 0) > 0, f"Gate 4 saved physical blocks ({g4.get('saved_blocks')})")
+    net_saved = g4.get("peak_blocks_no_sharing", 0) - g4.get("peak_blocks_with_sharing", 0)
+    check(g4.get("saved_blocks", 0) == net_saved and net_saved > 0,
+          f"Gate 4 net saved physical blocks ({g4.get('saved_blocks')} == {net_saved})")
+    expected_pct = 100.0 * net_saved / max(1, g4.get("peak_blocks_no_sharing", 1))
+    check(abs(g4.get("kv_memory_saved_pct", 0.0) - expected_pct) < 0.05,
+          f"Gate 4 net KV saved {g4.get('kv_memory_saved_pct', 0.0):.2f}% matches {expected_pct:.2f}%")
     check(g4.get("cow_copies", 0) > 0, f"Gate 4 CoW tail copies ({g4.get('cow_copies')})")
     check(g4.get("ttft_speedup", 0.0) > 1.2, f"Gate 4 TTFT speedup {g4.get('ttft_speedup'):.2f}x > 1.2x")
     check(0.0 < g4.get("peak_physical_utilization", 2.0) <= 1.0,

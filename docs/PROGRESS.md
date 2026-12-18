@@ -231,8 +231,8 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 2, d
     - `B=16`：`209.49 tok/s` vs 串行 `48.81 tok/s` (**`4.29x`**)
   - **Gate 2B（Continuous vs Static Batching，12 条短长混合请求，`bs=4`）**：Static `41.12 tok/s` (`avg TTFT = 2083.10 ms`, `120` 步) → Continuous **`60.87 tok/s`** (**`1.48x` 吞吐**, `avg TTFT = 1440.24 ms` / **`1.45x` TTFT 加速**, `65` 步)。
   - **Gate 3（固定 `64 MB` KV 内存池并发容量）**：对比连续预分配 (`max_seq_len=2048` 仅可承载 `1` 条并发)，`PagedKVCacheManager` (`block_size=16`, `170` blocks) 稳定同时服务 **`16` 条并发请求（`16.0x` 容量）**，峰值占 `128/170` 块，物理利用率 `1.0000`（`0` 抢占）。
-  - **Gate 4（`180` tokens 公共系统前缀 × 8 请求 Prefix Sharing + CoW）**：输出 **`100%` 一致**；峰值物理块从 `104` 降至 `28`（节省 `88` 块 / **`84.62%` KV 显存节省**，`cow_copies = 8`，物理利用率 `0.9375`），平均 TTFT 从 `4810.01 ms` 降至 **`476.82 ms`（`10.09x` 加速）**。
-- **下一步**：项目核心工程里程碑（Phase 0–6）已全部完成并通过审核门禁。
+  - **Gate 4（`180` tokens 公共系统前缀 × 8 请求 Prefix Sharing + CoW）**：输出 **`100%` 一致**；峰值物理块从 `104` 降至 `28`（净节省 **`76` 块 / `73.08%` 峰值 KV 显存**，同时 8 条子序列共复用 `88` 个前缀块引用，`cow_copies = 8`，物理利用率 `0.9375`），平均 TTFT 从 `4810.01 ms` 降至 **`476.82 ms`（`10.09x` 加速）**。
+- **下一步**：执行 Phase 8（按 `review-4.md` 修正 Gate 4 净省块数口径、编写 `docs/DESIGN.md`、重写 `docs/ARCHITECTURE_AND_INTERVIEW.md` 含 3 版简历与 15 道深水区面试问答、打磨 `README.md` 真实对话实录并完结 `phase-8` / `v1.0.0`）。
 
 ### Phase 6 `scripts/audit.ps1 -Since review-3` 汇总表
 
@@ -255,3 +255,20 @@ docs.progress        PASS   updated 0.0 h ago
 tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 2, deleted test files: 0
 ```
 
+
+
+---
+
+## Phase 8 — 口径精修、系统白皮书、简历/面试终稿与最终收官（`v1.0.0`）
+
+- **完成内容**：
+  1. **精修 Gate 4 净省块数口径与 `audit.ps1` 自动校验**：
+     - 修正 [bench_phase6.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/benchmarks/bench_phase6.cpp)、[verify_phase6.py](file:///d:/Antigravity%20IDE/Code/mini-infer/tools/verify_phase6.py) 与文档中的 Gate 4 统计口径，将无共享 (`104` 块) vs 前缀共享 (`28` 块) 的净节省峰值物理块严格对齐为 **`104 - 28 = 76` 块（`73.08%` 净峰值 KV 节省）**，并单独标注 8 条子查询复用了 **`88` 个完整前缀块引用**；同步修正 `bench_phase6.cpp:396/406` 注释笔误（`170 blocks`）。
+     - 在 [audit.ps1](file:///d:/Antigravity%20IDE/Code/mini-infer/scripts/audit.ps1) 中集成 `golden.phase6`（存在 `build/bench_phase6.json` 时自动执行 `python tools/verify_phase6.py --check-only`）。
+  2. **系统设计白皮书与架构/面试宝典终稿**：
+     - 新建 [DESIGN.md](file:///d:/Antigravity%20IDE/Code/mini-infer/docs/DESIGN.md)：含端到端 Mermaid 架构图、`.minf v2` 字节布局图、`ArenaScope + Chunked Prefill` 零分配生命周期、`Q8_0` `maddubs` `[-127, 127]` 防溢出数学证明与 `nb` 外层 L1 分块、`PagedKVCache` 六维块池与 CoW 状态机、物理利用率守恒与 `ContinuousBatchScheduler` Roofline 分析。
+     - 彻底重写 [ARCHITECTURE_AND_INTERVIEW.md](file:///d:/Antigravity%20IDE/Code/mini-infer/docs/ARCHITECTURE_AND_INTERVIEW.md)：全量替换 Phase 0 合成权重占位为真实 `Qwen2.5-0.5B-Instruct` Phase 3–6 审计数据，产出 **3 版可直接复制的简历项目描述**（AI Infra 专项版 / C++ 高性能通用版 / 一页纸精炼 4 行版）及 **15 道深水区面试追问与真实排障故事**。
+  3. **打磨门面 [README.md](file:///d:/Antigravity%20IDE/Code/mini-infer/README.md)**：补充真实 `mini_infer_cli.exe --chat` 3 轮中英与 C++ 代码生成实录（展示 `reusing 0 -> 50 -> 85 KV tokens` 增量 KV 复用）、完整从 HuggingFace 下载到全门禁复现命令及文档导航表，并将 `docs/reviews/review-4.md` 纳入版本库。
+- **Phase 8 终局验证结果**：
+  - `python tools/eval_ppl.py`：FP32 PPL `81.633248` vs Q8_0 PPL `80.988876`，相对差 **`0.7893% < 1%`**（PASS）。
+  - `python tools/verify_phase6.py`：`net_saved_blocks = 76 (73.08%)`、全部 23 项 Gate 1–4 断言全绿通过（`ALL PHASE 6 GATES PASSED!`）。
