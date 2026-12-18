@@ -272,3 +272,26 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 2, d
 - **Phase 8 终局验证结果**：
   - `python tools/eval_ppl.py`：FP32 PPL `81.633248` vs Q8_0 PPL `80.988876`，相对差 **`0.7893% < 1%`**（PASS）。
   - `python tools/verify_phase6.py`：`net_saved_blocks = 76 (73.08%)`、全部 23 项 Gate 1–4 断言全绿通过（`ALL PHASE 6 GATES PASSED!`）。
+  - **终局审核**：`powershell -ExecutionPolicy Bypass -File scripts/audit.ps1 -Since review-4` 全部门禁通过，工作区干净，已打收官标签 `phase-8` 与 `v1.0.0`。
+
+### Phase 8 `scripts/audit.ps1 -Since review-4` 汇总表
+
+```text
+Check                Status Detail
+-----                ------ ------
+git.history          PASS   13 commits, phase tags: phase-0,phase-2,phase-3,phase-4,phase-5,phase-6,phase-8
+git.worktree         PASS   clean (updated after commit)
+cmake.sources        PASS   14 sources all present
+build.configure      PASS   ok
+build.compile        PASS   ok, 0 warning lines
+tests.unit           PASS   exit 0 (12/12 test suites passed)
+golden.hf            PASS   exit 0, see build\audit\golden.log
+golden.tokenizer     PASS   exit 0 (1250/1250 exact match)
+golden.phase6        PASS   exit 0, see build\audit\phase6.log
+claims.unverified    PASS   claims consistent with golden status
+zero-alloc.static    WARN   73 heap-alloc sites in hot dirs (must be outside decode loop)
+simd.silent-fallback WARN   1 calls to *_naive inside SIMD files
+code.todo            INFO   0 TODO/FIXME/stub markers
+docs.progress        PASS   updated 0.0 h ago
+tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 0, deleted test files: 0
+```
