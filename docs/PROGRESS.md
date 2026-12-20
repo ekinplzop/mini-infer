@@ -334,3 +334,25 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 0, d
   4. **Task 4 — 开源 CI 与文档同步**：
      - 新增 [ci.yml](file:///d:/Antigravity%20IDE/Code/mini-infer/.github/workflows/ci.yml)（`ubuntu-latest` GCC + `windows-latest` MSYS2 MinGW64 `-Werror` 构建与 `mini_infer_tests`），并将 `-Wa,-muse-unaligned-vector-move` 限制在 `MINGW` 条件分支。
      - 同步更新 `README.md`、`docs/DESIGN.md`、`docs/ARCHITECTURE_AND_INTERVIEW.md` 与 `docs/PROGRESS.md`。
+
+### Phase 9 `scripts/audit.ps1 -Since v1.0.0` 汇总表
+
+```text
+Check                Status Detail
+-----                ------ ------
+git.history          PASS   15 commits, phase tags: phase-0,phase-2,phase-3,phase-4,phase-5,phase-6,phase-8,phase-9
+git.worktree         PASS   clean (updated after commit)
+cmake.sources        PASS   14 sources all present
+build.configure      PASS   ok
+build.compile        PASS   ok, 0 warning lines
+tests.unit           PASS   exit 0 (13/13 test suites passed)
+golden.hf            PASS   exit 0, see build\audit\golden.log
+golden.tokenizer     PASS   exit 0 (1250/1250 exact match)
+golden.phase6        PASS   exit 0, see build\audit\phase6.log
+claims.unverified    PASS   claims consistent with golden status
+zero-alloc.static    WARN   73 heap-alloc sites in hot dirs (must be outside decode loop)
+simd.silent-fallback WARN   1 calls to *_naive inside SIMD files
+code.todo            INFO   0 TODO/FIXME/stub markers
+docs.progress        PASS   updated 0.0 h ago
+tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 4, deleted test files: 0
+```
