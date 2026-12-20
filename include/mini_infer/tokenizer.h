@@ -8,6 +8,11 @@
 
 namespace mini_infer {
 
+enum class TokenizerProfile : uint8_t {
+    QWEN2  = 0,
+    LLAMA3 = 1,
+};
+
 class Tokenizer {
 public:
     explicit Tokenizer(int32_t vocab_size = 512);
@@ -15,11 +20,15 @@ public:
     // Legacy v1 / vocab-only loader (kept for backward compatibility)
     void load_vocab(std::vector<std::string> tokens);
 
-    // Full Phase 4 Byte-Level BPE loader (vocab + merges + special tokens)
+    // Full Phase 4/9 Byte-Level BPE loader (vocab + merges + special tokens + profile)
     void load_bpe(
         std::vector<std::string> vocab,
         std::vector<std::string> merges,
-        std::vector<std::pair<std::string, int32_t>> special_tokens);
+        std::vector<std::pair<std::string, int32_t>> special_tokens,
+        TokenizerProfile profile = TokenizerProfile::QWEN2);
+
+    void set_profile(TokenizerProfile profile) noexcept { profile_ = profile; }
+    TokenizerProfile profile() const noexcept { return profile_; }
 
     std::vector<int32_t> encode(const std::string& text) const;
     std::string decode(int32_t token_id) const;
@@ -43,6 +52,7 @@ private:
 
     int32_t vocab_size_ = 512;
     bool    bpe_loaded_ = false;
+    TokenizerProfile profile_ = TokenizerProfile::QWEN2;
 
     std::vector<std::string> id_to_token_;
     std::vector<std::string> id_to_raw_bytes_;
@@ -51,8 +61,8 @@ private:
     // Sorted by descending token byte length for leftmost-longest priority matching
     std::vector<std::pair<std::string, int32_t>> special_tokens_;
     std::vector<bool> is_special_id_;
-    int32_t eos_im_end_id_    = -1;
-    int32_t eos_endoftext_id_ = -1;
+    bool special_first_byte_[256]{};
+    std::vector<int32_t> eos_token_ids_;
 
     int32_t byte_to_token_id_[256]{};
     std::unordered_map<uint64_t, MergeRule> merge_ranks_;

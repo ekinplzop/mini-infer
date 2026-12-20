@@ -321,9 +321,10 @@ std::array<uint32_t, 256> build_gpt2_byte_to_cp() {
     return map;
 }
 
-std::size_t match_qwen2_piece(const uint32_t* cps, std::size_t n, std::size_t i) {
-    // Exact 7-branch Qwen2 regex pre-tokenizer:
-    // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+std::size_t match_bpe_piece(const uint32_t* cps, std::size_t n, std::size_t i, TokenizerProfile profile) {
+    // 7-branch regex pre-tokenizer:
+    //   QWEN2 : (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+    //   LLAMA3: (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
 
     // Branch 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
     if (cps[i] == '\'') {
@@ -354,8 +355,14 @@ std::size_t match_qwen2_piece(const uint32_t* cps, std::size_t n, std::size_t i)
         return j;
     }
 
-    // Branch 3: \p{N} (single Unicode number codepoint)
+    // Branch 3: \p{N} (QWEN2) or \p{N}{1,3} (LLAMA3)
     if (is_unicode_number(cps[i])) {
+        if (profile == TokenizerProfile::LLAMA3) {
+            std::size_t j = i + 1;
+            const std::size_t lim = std::min(n, i + 3);
+            while (j < lim && is_unicode_number(cps[j])) ++j;
+            return j;
+        }
         return i + 1;
     }
 
@@ -416,6 +423,8 @@ void Tokenizer::load_vocab(std::vector<std::string> tokens) {
     id_to_raw_bytes_.clear();
     special_tokens_.clear();
     is_special_id_.assign(vocab_size_, false);
+    std::memset(special_first_byte_, 0, sizeof(special_first_byte_));
+    eos_token_ids_.clear();
     merge_ranks_.clear();
     token_to_id_.clear();
     token_to_id_.reserve(id_to_token_.size());
@@ -427,7 +436,9 @@ void Tokenizer::load_vocab(std::vector<std::string> tokens) {
 void Tokenizer::load_bpe(
     std::vector<std::string> vocab,
     std::vector<std::string> merges,
-    std::vector<std::pair<std::string, int32_t>> special_tokens) {
+    std::vector<std::pair<std::string, int32_t>> special_tokens,
+    TokenizerProfile profile) {
+    profile_ = profile;
     id_to_token_ = std::move(vocab);
     vocab_size_ = static_cast<int32_t>(id_to_token_.size());
 
@@ -438,11 +449,14 @@ void Tokenizer::load_bpe(
     }
 
     is_special_id_.assign(vocab_size_, false);
+    std::memset(special_first_byte_, 0, sizeof(special_first_byte_));
     special_tokens_ = std::move(special_tokens);
-    eos_im_end_id_ = -1;
-    eos_endoftext_id_ = -1;
+    eos_token_ids_.clear();
 
     for (const auto& sp : special_tokens_) {
+        if (!sp.first.empty()) {
+            special_first_byte_[static_cast<uint8_t>(sp.first[0])] = true;
+        }
         if (sp.second >= 0 && sp.second < vocab_size_) {
             is_special_id_[sp.second] = true;
             if (sp.second >= static_cast<int32_t>(id_to_token_.size()) || id_to_token_[sp.second].empty()) {
@@ -450,10 +464,9 @@ void Tokenizer::load_bpe(
             }
             token_to_id_[sp.first] = sp.second;
         }
-        if (sp.first == "<|im_end|>") {
-            eos_im_end_id_ = sp.second;
-        } else if (sp.first == "<|endoftext|>") {
-            eos_endoftext_id_ = sp.second;
+        if (sp.first == "<|im_end|>" || sp.first == "<|endoftext|>" ||
+            sp.first == "<|eot_id|>" || sp.first == "<|end_of_text|>") {
+            eos_token_ids_.push_back(sp.second);
         }
     }
 
@@ -535,8 +548,9 @@ int32_t Tokenizer::special_token_id(const std::string& token) const {
 
 bool Tokenizer::is_eos_token(int32_t token_id) const noexcept {
     if (token_id < 0) return false;
-    if (eos_im_end_id_ >= 0 && token_id == eos_im_end_id_) return true;
-    if (eos_endoftext_id_ >= 0 && token_id == eos_endoftext_id_) return true;
+    for (int32_t eid : eos_token_ids_) {
+        if (token_id == eid) return true;
+    }
     return false;
 }
 
@@ -619,14 +633,16 @@ void Tokenizer::encode_plain_segment(const std::string& seg, std::vector<int32_t
         }
     } else {
         cps = decode_utf8(seg);
-        normalize_nfc(cps);
+        if (profile_ == TokenizerProfile::QWEN2) {
+            normalize_nfc(cps);
+        }
     }
 
     const std::size_t n = cps.size();
     std::size_t i = 0;
     std::string piece_utf8;
     while (i < n) {
-        const std::size_t j = match_qwen2_piece(cps.data(), n, i);
+        const std::size_t j = match_bpe_piece(cps.data(), n, i, profile_);
         piece_utf8.clear();
         for (std::size_t k = i; k < j; ++k) {
             encode_utf8_cp(cps[k], piece_utf8);
@@ -653,17 +669,19 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text) const {
 
         while (pos < n) {
             bool matched = false;
-            for (const auto& sp : special_tokens_) {
-                const std::size_t slen = sp.first.size();
-                if (slen <= n - pos && text.compare(pos, slen, sp.first) == 0) {
-                    if (pos > seg_start) {
-                        encode_plain_segment(text.substr(seg_start, pos - seg_start), ids);
+            if (special_first_byte_[static_cast<uint8_t>(text[pos])]) {
+                for (const auto& sp : special_tokens_) {
+                    const std::size_t slen = sp.first.size();
+                    if (slen <= n - pos && text.compare(pos, slen, sp.first) == 0) {
+                        if (pos > seg_start) {
+                            encode_plain_segment(text.substr(seg_start, pos - seg_start), ids);
+                        }
+                        ids.push_back(sp.second);
+                        pos += slen;
+                        seg_start = pos;
+                        matched = true;
+                        break;
                     }
-                    ids.push_back(sp.second);
-                    pos += slen;
-                    seg_start = pos;
-                    matched = true;
-                    break;
                 }
             }
             if (!matched) {

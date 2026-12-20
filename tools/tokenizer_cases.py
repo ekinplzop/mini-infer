@@ -26,10 +26,10 @@ def find_cli_exe(root: Path) -> Path:
         root / "build" / "audit" / "mini_infer_cli",
         root / "build" / "mini_infer_cli",
     ]
-    for c in candidates:
-        if c.exists():
-            return c
-    raise FileNotFoundError(f"Could not find mini_infer_cli binary in {candidates}")
+    existing = [c for c in candidates if c.exists()]
+    if not existing:
+        raise FileNotFoundError(f"Could not find mini_infer_cli binary in {candidates}")
+    return max(existing, key=lambda p: p.stat().st_mtime)
 
 
 def generate_cases() -> list[tuple[str, str]]:
@@ -159,26 +159,51 @@ def generate_cases() -> list[tuple[str, str]]:
 
 
 def main() -> int:
+    root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description="Verify C++ BPE tokenizer parity against HuggingFace")
     parser.add_argument("--check", action="store_true", help="Run full C++ vs HF parity verification")
+    parser.add_argument("--hf-dir", default=str(root / "models" / "Qwen2.5-0.5B-Instruct"))
+    parser.add_argument("--model", default=str(root / "models" / "qwen2.5-0.5b-instruct-fp32.minf"))
     args = parser.parse_args()
 
-    root = Path(__file__).resolve().parent.parent
-    model_dir = root / "models" / "Qwen2.5-0.5B-Instruct"
-    minf_path = root / "models" / "qwen2.5-0.5b-instruct-fp32.minf"
+    model_dir = Path(args.hf_dir)
+    minf_path = Path(args.model)
 
     cases = generate_cases()
+    tok = None
+    if args.check:
+        if not model_dir.exists() or not minf_path.exists():
+            print("[FAIL] Missing model files for tokenizer parity check.")
+            return 1
+        tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=False)
+        vocab = tok.get_vocab()
+        if "<|start_header_id|>" in vocab and "<|eot_id|>" in vocab:
+            llama3_specials = [
+                "<|begin_of_text|>", "<|end_of_text|>",
+                "<|start_header_id|>", "<|end_header_id|>",
+                "<|eot_id|>", "<|eom_id|>", "<|python_tag|>",
+            ]
+            for sp in llama3_specials:
+                if sp in vocab:
+                    cases.append(("llama3_special", sp))
+                    cases.append(("llama3_special", f"prefix {sp} suffix"))
+                    cases.append(("llama3_special", f"e\u0301{sp}2026"))
+            cases.append((
+                "llama3_chat",
+                "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+                "You are helpful.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n"
+                "Count 123456789 and say hi👋!<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+            ))
+            for d in ("1", "12", "123", "1234", "12345", "123456", "1234567", "20261221", "9876543210"):
+                cases.append(("llama3_digits", d))
+                cases.append(("llama3_digits", f"ID:{d} v{d}.0"))
+
     print(f"Generated {len(cases)} tokenizer test cases.")
 
     if not args.check:
         return 0
 
-    if not model_dir.exists() or not minf_path.exists():
-        print("[FAIL] Missing model files for tokenizer parity check.")
-        return 1
-
     cli_exe = find_cli_exe(root)
-    tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=False)
 
     tmp_dir = root / "build"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -219,7 +244,7 @@ def main() -> int:
             cpp_stream = f.read(str_len).decode("utf-8", errors="replace") if str_len else ""
 
             hf_ids = tok.encode(text, add_special_tokens=False)
-            hf_dec = tok.decode(hf_ids, skip_special_tokens=False)
+            hf_dec = tok.decode(hf_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
 
             enc_ok = (cpp_ids == hf_ids)
             dec_ok = (cpp_dec == hf_dec)

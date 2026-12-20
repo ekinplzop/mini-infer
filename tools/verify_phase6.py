@@ -16,11 +16,11 @@ from pathlib import Path
 def resolve_exe(root: Path, explicit: str | None) -> Path:
     if explicit:
         return Path(explicit)
-    for rel in ("build/mini_infer_phase6.exe", "build/audit/mini_infer_phase6.exe"):
-        p = root / rel
-        if p.exists():
-            return p
-    raise FileNotFoundError("Could not locate mini_infer_phase6.exe in build/ or build/audit/")
+    candidates = [root / rel for rel in ("build/mini_infer_phase6.exe", "build/audit/mini_infer_phase6.exe", "build/mini_infer_phase6", "build/audit/mini_infer_phase6")]
+    existing = [c for c in candidates if c.exists()]
+    if not existing:
+        raise FileNotFoundError("Could not locate mini_infer_phase6 binary in build/ or build/audit/")
+    return max(existing, key=lambda p: p.stat().st_mtime)
 
 
 def main() -> int:

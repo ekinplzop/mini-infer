@@ -231,14 +231,32 @@ int run_chat_mode(
     int32_t unfed_token = -1;
     int32_t turn = 0;
 
+    const bool use_llama3_chat =
+        (tok.special_token_id("<|start_header_id|>") >= 0) &&
+        (tok.special_token_id("<|eot_id|>") >= 0);
+    const std::string effective_system =
+        (system_prompt.empty() && use_llama3_chat) ? "You are a helpful assistant." : system_prompt;
+
     auto process_turn = [&](const std::string& user_text) -> bool {
         turn += 1;
         std::string delta_text;
-        if (turn == 1) {
-            delta_text = "<|im_start|>system\n" + system_prompt + "<|im_end|>\n"
-                       + "<|im_start|>user\n" + user_text + "<|im_end|>\n<|im_start|>assistant\n";
+        if (use_llama3_chat) {
+            if (turn == 1) {
+                delta_text = "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+                           + effective_system + "<|eot_id|>"
+                           + "<|start_header_id|>user<|end_header_id|>\n\n" + user_text
+                           + "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n";
+            } else {
+                delta_text = "<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n" + user_text
+                           + "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n";
+            }
         } else {
-            delta_text = "<|im_end|>\n<|im_start|>user\n" + user_text + "<|im_end|>\n<|im_start|>assistant\n";
+            if (turn == 1) {
+                delta_text = "<|im_start|>system\n" + effective_system + "<|im_end|>\n"
+                           + "<|im_start|>user\n" + user_text + "<|im_end|>\n<|im_start|>assistant\n";
+            } else {
+                delta_text = "<|im_end|>\n<|im_start|>user\n" + user_text + "<|im_end|>\n<|im_start|>assistant\n";
+            }
         }
 
         std::vector<int32_t> delta_tokens;
@@ -347,7 +365,7 @@ int main(int argc, char** argv) {
 
     std::string model_path;
     std::string prompt;
-    std::string system_prompt = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+    std::string system_prompt;
     std::string tokens_csv;
     std::string backend_str = "avx2";
     int32_t num_threads = 0;
@@ -461,6 +479,14 @@ int main(int argc, char** argv) {
     }
 
     if (chat_mode) {
+        if (system_prompt.empty()) {
+            const bool is_llama3_chat =
+                (model->tokenizer().special_token_id("<|start_header_id|>") >= 0) &&
+                (model->tokenizer().special_token_id("<|eot_id|>") >= 0);
+            system_prompt = is_llama3_chat
+                ? "You are a helpful assistant."
+                : "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+        }
         return run_chat_mode(*model, system_prompt, prompt, max_tokens, samp_cfg);
     }
 

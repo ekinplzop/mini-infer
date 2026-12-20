@@ -25,6 +25,14 @@ enum class QuantType : uint32_t {
     Q8_0      = 1,
 };
 
+struct RopeScalingConfig {
+    bool  enabled                          = false;
+    float factor                           = 1.0f;
+    float low_freq_factor                  = 1.0f;
+    float high_freq_factor                 = 1.0f;
+    float original_max_position_embeddings = 8192.0f;
+};
+
 struct ModelConfig {
     int32_t dim          = 128;
     int32_t hidden_dim   = 384;

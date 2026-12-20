@@ -1079,6 +1079,193 @@ void test_batched_decode_and_scheduler_parity() {
     std::cout << "  [PASS] test_batched_decode_and_scheduler_parity\n";
 }
 
+void test_llama3_rope_and_tokenizer_profile() {
+    g_tests_run++;
+
+    // 1. Verify Llama-3 piecewise wavelength RoPE scaling matches HuggingFace _compute_llama3_parameters
+    RopeScalingConfig rs{};
+    rs.enabled = true;
+    rs.factor = 32.0f;
+    rs.low_freq_factor = 1.0f;
+    rs.high_freq_factor = 4.0f;
+    rs.original_max_position_embeddings = 8192.0f;
+
+    const auto scaled = LlamaModel::compute_rope_inv_freq(64, 500000.0f, rs);
+    const auto base   = LlamaModel::compute_rope_inv_freq(64, 500000.0f, RopeScalingConfig{});
+    CHECK_TRUE(scaled.size() == 32 && base.size() == 32, "expected 32 RoPE frequency bins");
+
+    constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
+    const double low_w  = 8192.0 / 1.0;
+    const double high_w = 8192.0 / 4.0;
+    bool saw_high = false, saw_mid = false, saw_low = false;
+    for (int32_t i = 0; i < 32; ++i) {
+        const double w = kTwoPi / base[i];
+        double expected = base[i];
+        if (w > low_w) {
+            expected = base[i] / 32.0;
+            saw_low = true;
+        } else if (w >= high_w) {
+            const double smooth = (8192.0 / w - 1.0) / (4.0 - 1.0);
+            expected = (1.0 - smooth) * (base[i] / 32.0) + smooth * base[i];
+            saw_mid = true;
+        } else {
+            saw_high = true;
+        }
+        CHECK_TRUE(std::fabs(scaled[i] - expected) < 1e-12,
+                   "Llama-3 RoPE scaling mismatch at bin " + std::to_string(i));
+    }
+    CHECK_TRUE(saw_high && saw_mid && saw_low, "test must exercise high/mid/low RoPE zones");
+
+    // 2. Verify TokenizerProfile::LLAMA3 skips NFC, splits \p{N}{1,3}, and detects Llama-3 EOS tokens
+    auto build_byte_vocab = [](int32_t extra_tokens) {
+        std::vector<std::string> vocab;
+        vocab.reserve(256 + extra_tokens);
+        auto push_cp = [](uint32_t cp, std::string& out) {
+            if (cp < 0x80) {
+                out.push_back(static_cast<char>(cp));
+            } else {
+                out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            }
+        };
+        uint32_t next_cp = 256;
+        for (int b = 0; b < 256; ++b) {
+            const bool direct = (b >= '!' && b <= '~') || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF);
+            std::string sym;
+            push_cp(direct ? static_cast<uint32_t>(b) : next_cp++, sym);
+            vocab.push_back(std::move(sym));
+        }
+        for (int e = 0; e < extra_tokens; ++e) {
+            vocab.push_back("<extra_" + std::to_string(e) + ">");
+        }
+        return vocab;
+    };
+
+    // Add byte-level merges so "202" and "2026" can merge only within pre-tokenizer pieces
+    auto vocab = build_byte_vocab(4);
+    const std::vector<std::pair<std::string, int32_t>> specials = {
+        {"<|begin_of_text|>", 256},
+        {"<|end_of_text|>",   257},
+        {"<|eot_id|>",        258},
+    };
+    std::vector<std::string> merges;
+    vocab.push_back("20");
+    vocab.push_back("202");
+    vocab.push_back("2026");
+    vocab.push_back("\xC3\xA9"); // U+00E9 precomposed é
+    merges.push_back("2 0");
+    merges.push_back("20 2");
+    merges.push_back("202 6");
+
+    Tokenizer tok_q(static_cast<int32_t>(vocab.size()));
+    tok_q.load_bpe(vocab, merges, specials, TokenizerProfile::QWEN2);
+    Tokenizer tok_l(static_cast<int32_t>(vocab.size()));
+    tok_l.load_bpe(vocab, merges, specials, TokenizerProfile::LLAMA3);
+
+    // "2026": Qwen2 (\p{N}) emits 4 single-digit tokens; Llama-3 (\p{N}{1,3}) merges "202" + "6" (2 tokens)
+    const auto q_nums = tok_q.encode("2026");
+    const auto l_nums = tok_l.encode("2026");
+    CHECK_TRUE(q_nums.size() == 4, "QWEN2 must split '2026' into 4 single digits");
+    CHECK_TRUE(l_nums.size() == 2, "LLAMA3 must split '2026' as '202'+'6' (2 tokens)");
+    CHECK_TRUE(tok_l.decode(l_nums[0]) == "202" && tok_l.decode(l_nums[1]) == "6",
+               "LLAMA3 digit chunk mismatch");
+
+    // NFD "e\u0301" (3 UTF-8 bytes) vs NFC "\u00e9" (2 UTF-8 bytes): LLAMA3 skips NFC so lengths stay distinct
+    const auto q_nfd = tok_q.encode("e\xcc\x81");
+    const auto q_nfc = tok_q.encode("\xc3\xa9");
+    const auto l_nfd = tok_l.encode("e\xcc\x81");
+    const auto l_nfc = tok_l.encode("\xc3\xa9");
+    CHECK_TRUE(q_nfd == q_nfc, "QWEN2 must normalize NFD to NFC");
+    CHECK_TRUE(l_nfd.size() == 3 && l_nfc.size() == 2 && l_nfd != l_nfc,
+               "LLAMA3 must skip NFC normalization");
+
+    // Dynamic EOS detection
+    CHECK_TRUE(tok_l.is_eos_token(257) && tok_l.is_eos_token(258), "LLAMA3 EOS tokens not detected");
+    CHECK_TRUE(!tok_l.is_eos_token(256), "BOS must not be treated as EOS");
+
+    // 3. Round-trip .minf v2 with kMinfFlagLlama3Rope | kMinfFlagLlama3Tokenizer + model.rope_scaling
+    const std::filesystem::path tmp_path = std::filesystem::temp_directory_path() / "mini_infer_llama3_test.minf";
+    const int32_t dim = 64, hidden = 128, n_layers = 1, n_heads = 2, n_kv_heads = 1, vocab_sz = 32, max_seq = 64;
+    struct TmpItem { std::string name; MinfDType dtype; std::vector<int64_t> shape; std::vector<uint8_t> bytes; };
+    std::vector<TmpItem> items;
+    auto add_f32 = [&](const std::string& name, const std::vector<float>& vals, const std::vector<int64_t>& shape) {
+        TmpItem it{name, MinfDType::FP32, shape, std::vector<uint8_t>(vals.size() * sizeof(float))};
+        std::memcpy(it.bytes.data(), vals.data(), it.bytes.size());
+        items.push_back(std::move(it));
+    };
+    add_f32("model.embed_tokens.weight", std::vector<float>(vocab_sz * dim, 0.01f), {vocab_sz, dim});
+    add_f32("model.layers.0.input_layernorm.weight", std::vector<float>(dim, 1.0f), {dim});
+    add_f32("model.layers.0.self_attn.q_proj.weight", std::vector<float>(dim * dim, 0.01f), {dim, dim});
+    add_f32("model.layers.0.self_attn.k_proj.weight", std::vector<float>(dim * dim / 2, 0.01f), {dim / 2, dim});
+    add_f32("model.layers.0.self_attn.v_proj.weight", std::vector<float>(dim * dim / 2, 0.01f), {dim / 2, dim});
+    add_f32("model.layers.0.self_attn.o_proj.weight", std::vector<float>(dim * dim, 0.01f), {dim, dim});
+    add_f32("model.layers.0.post_attention_layernorm.weight", std::vector<float>(dim, 1.0f), {dim});
+    add_f32("model.layers.0.mlp.gate_proj.weight", std::vector<float>(hidden * dim, 0.01f), {hidden, dim});
+    add_f32("model.layers.0.mlp.up_proj.weight", std::vector<float>(hidden * dim, 0.01f), {hidden, dim});
+    add_f32("model.layers.0.mlp.down_proj.weight", std::vector<float>(dim * hidden, 0.01f), {dim, hidden});
+    add_f32("model.norm.weight", std::vector<float>(dim, 1.0f), {dim});
+    add_f32("model.rope_scaling", {32.0f, 1.0f, 4.0f, 8192.0f}, {4});
+
+    auto align64 = [](uint64_t x) -> uint64_t { return (x + 63u) & ~63u; };
+    uint64_t off = align64(sizeof(MinfHeader) + items.size() * sizeof(MinfTensorEntry));
+    std::vector<MinfTensorEntry> entries(items.size());
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        MinfTensorEntry e{};
+        std::strncpy(e.name, items[i].name.c_str(), sizeof(e.name) - 1);
+        e.dtype = static_cast<uint32_t>(items[i].dtype);
+        e.ndim = static_cast<uint32_t>(items[i].shape.size());
+        for (std::size_t d = 0; d < items[i].shape.size(); ++d) e.shape[d] = items[i].shape[d];
+        e.offset = off;
+        e.nbytes = items[i].bytes.size();
+        e.crc32 = compute_crc32(items[i].bytes.data(), items[i].bytes.size());
+        entries[i] = e;
+        off = align64(off + e.nbytes);
+    }
+
+    MinfHeader hdr{};
+    static_assert(sizeof(MinfHeader) == 64, "MinfHeader size must remain 64 bytes");
+    hdr.magic = kMinfMagic;
+    hdr.version = kMinfVersionV2;
+    hdr.dim = dim;
+    hdr.hidden_dim = hidden;
+    hdr.n_layers = n_layers;
+    hdr.n_heads = n_heads;
+    hdr.n_kv_heads = n_kv_heads;
+    hdr.vocab_size = vocab_sz;
+    hdr.max_seq_len = max_seq;
+    hdr.rms_norm_eps = 1e-5f;
+    hdr.rope_theta = 500000.0f;
+    hdr.quant_mode = static_cast<uint32_t>(QuantType::NONE_FP32);
+    hdr.tie_word_embeddings = 1;
+    hdr.flags = kMinfFlagLlama3Rope | kMinfFlagLlama3Tokenizer;
+    hdr.tensor_count = static_cast<uint32_t>(items.size());
+    {
+        std::ofstream out(tmp_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        out.write(reinterpret_cast<const char*>(entries.data()), entries.size() * sizeof(MinfTensorEntry));
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const uint64_t pos = static_cast<uint64_t>(out.tellp());
+            if (entries[i].offset > pos) {
+                std::vector<char> zeros(static_cast<std::size_t>(entries[i].offset - pos), 0);
+                out.write(zeros.data(), zeros.size());
+            }
+            out.write(reinterpret_cast<const char*>(items[i].bytes.data()), static_cast<std::streamsize>(items[i].bytes.size()));
+        }
+    }
+
+    MinfInspectReport rep = LlamaModel::inspect_minf_v2(tmp_path.string());
+    CHECK_TRUE(rep.all_valid, "inspect_minf_v2 failed on Llama-3 fixture");
+    {
+        auto m = LlamaModel::load_from_minf(tmp_path.string(), BackendType::AVX2_FP32, false);
+        CHECK_TRUE(m->rope_scaling().enabled, "rope_scaling must be enabled");
+        CHECK_TRUE(std::fabs(m->rope_scaling().factor - 32.0f) < 1e-6f, "rope_scaling factor mismatch");
+        CHECK_TRUE(std::fabs(m->rope_scaling().original_max_position_embeddings - 8192.0f) < 1e-3f,
+                   "rope_scaling orig_ctx mismatch");
+    }
+    std::filesystem::remove(tmp_path);
+    std::cout << "  [PASS] test_llama3_rope_and_tokenizer_profile\n";
+}
+
 } // namespace
 
 int main() {
@@ -1095,6 +1282,7 @@ int main() {
     test_offline_q8_minf_v2();
     test_paged_kv_telemetry_conservation();
     test_batched_decode_and_scheduler_parity();
+    test_llama3_rope_and_tokenizer_profile();
 
     std::cout << "\nSummary: " << (g_tests_run - g_tests_failed) << "/" << g_tests_run << " test suites passed.\n";
     return (g_tests_failed == 0) ? 0 : 1;

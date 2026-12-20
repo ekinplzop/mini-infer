@@ -97,18 +97,52 @@ void LlamaModel::init_arena(int32_t max_batch_tokens) {
     arena_ = ArenaAllocator(bytes);
 }
 
+std::vector<double> LlamaModel::compute_rope_inv_freq(
+    int32_t head_dim,
+    float rope_theta,
+    const RopeScalingConfig& rs) {
+    const int32_t half_dim = head_dim / 2;
+    const double theta = static_cast<double>(rope_theta);
+    const double d_head = static_cast<double>(head_dim);
+    std::vector<double> inv_freq(half_dim);
+
+    constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
+    const double factor = static_cast<double>(rs.factor);
+    const double low_freq_factor = static_cast<double>(rs.low_freq_factor);
+    const double high_freq_factor = static_cast<double>(rs.high_freq_factor);
+    const double old_ctx = static_cast<double>(rs.original_max_position_embeddings);
+    const bool apply_llama3 = rs.enabled && factor > 0.0 && low_freq_factor > 0.0 && high_freq_factor > low_freq_factor;
+    const double low_freq_wavelen = apply_llama3 ? (old_ctx / low_freq_factor) : 0.0;
+    const double high_freq_wavelen = apply_llama3 ? (old_ctx / high_freq_factor) : 0.0;
+
+    for (int32_t i = 0; i < half_dim; ++i) {
+        double freq = 1.0 / std::pow(theta, static_cast<double>(2 * i) / d_head);
+        if (apply_llama3) {
+            const double wavelen = kTwoPi / freq;
+            if (wavelen > low_freq_wavelen) {
+                freq /= factor;
+            } else if (wavelen >= high_freq_wavelen) {
+                const double smooth = (old_ctx / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor);
+                freq = (1.0 - smooth) * (freq / factor) + smooth * freq;
+            }
+        }
+        inv_freq[i] = freq;
+    }
+    return inv_freq;
+}
+
+void LlamaModel::set_rope_scaling(const RopeScalingConfig& rs) {
+    rope_scaling_ = rs;
+    init_rope_cache();
+}
+
 void LlamaModel::init_rope_cache() {
     const int32_t half_dim = cfg_.head_dim() / 2;
     const int32_t max_pos = std::max<int32_t>(1, cfg_.max_seq_len);
     rope_cos_.resize(static_cast<std::size_t>(max_pos) * half_dim);
     rope_sin_.resize(static_cast<std::size_t>(max_pos) * half_dim);
 
-    const double theta = static_cast<double>(cfg_.rope_theta);
-    const double d_head = static_cast<double>(cfg_.head_dim());
-    std::vector<double> inv_freq(half_dim);
-    for (int32_t i = 0; i < half_dim; ++i) {
-        inv_freq[i] = 1.0 / std::pow(theta, static_cast<double>(2 * i) / d_head);
-    }
+    const std::vector<double> inv_freq = compute_rope_inv_freq(cfg_.head_dim(), cfg_.rope_theta, rope_scaling_);
 
     for (int32_t pos = 0; pos < max_pos; ++pos) {
         float* c_row = rope_cos_.data() + static_cast<std::size_t>(pos) * half_dim;
@@ -519,12 +553,28 @@ std::unique_ptr<LlamaModel> LlamaModel::load_from_minf(
             return out;
         };
 
+        if ((hdr.flags & kMinfFlagLlama3Rope) != 0) {
+            const float* rs_ptr = get_fp32("model.rope_scaling", 4, true);
+            RopeScalingConfig rs;
+            rs.enabled = true;
+            rs.factor = rs_ptr[0];
+            rs.low_freq_factor = rs_ptr[1];
+            rs.high_freq_factor = rs_ptr[2];
+            rs.original_max_position_embeddings = rs_ptr[3];
+            model->set_rope_scaling(rs);
+        }
+
+        const TokenizerProfile tok_profile = ((hdr.flags & kMinfFlagLlama3Tokenizer) != 0)
+            ? TokenizerProfile::LLAMA3
+            : TokenizerProfile::QWEN2;
+
         std::vector<std::string> vocab_strs = parse_str_list_blob("tokenizer.vocab");
         std::vector<std::string> merge_strs = parse_str_list_blob("tokenizer.merges");
         std::vector<std::pair<std::string, int32_t>> special_toks = parse_special_tokens_json();
         if (static_cast<int32_t>(vocab_strs.size()) == cfg.vocab_size) {
             if (!merge_strs.empty()) {
-                model->tokenizer_.load_bpe(std::move(vocab_strs), std::move(merge_strs), std::move(special_toks));
+                model->tokenizer_.load_bpe(
+                    std::move(vocab_strs), std::move(merge_strs), std::move(special_toks), tok_profile);
             } else {
                 model->tokenizer_.load_vocab(std::move(vocab_strs));
             }

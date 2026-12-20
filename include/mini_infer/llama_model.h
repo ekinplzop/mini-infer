@@ -90,6 +90,17 @@ public:
 
     const ModelConfig& config() const noexcept { return cfg_; }
     const Tokenizer& tokenizer() const noexcept { return tokenizer_; }
+    const RopeScalingConfig& rope_scaling() const noexcept { return rope_scaling_; }
+    void set_rope_scaling(const RopeScalingConfig& rs);
+
+    /**
+     * Computes inverse RoPE frequencies in double precision, supporting both standard
+     * RoPE and Llama-3 piecewise wavelength scaling (HuggingFace _compute_llama3_parameters).
+     */
+    static std::vector<double> compute_rope_inv_freq(
+        int32_t head_dim,
+        float rope_theta,
+        const RopeScalingConfig& rs);
 
     /**
      * Runs a single autoregressive decode step for `seq_id` at position `pos`.
@@ -158,6 +169,7 @@ private:
                     int32_t M, int32_t N, int32_t K);
 
     ModelConfig cfg_;
+    RopeScalingConfig rope_scaling_{};
     BackendType backend_ = BackendType::AVX2_FP32;
     bool tie_embeddings_ = false;
     bool has_q8_         = false;

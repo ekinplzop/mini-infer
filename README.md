@@ -1,6 +1,22 @@
 # mini-infer: High-Performance C++20 LLM Inference Engine
 
-`mini-infer` is a dependency-free, modern **C++20** Transformer inference engine built from scratch that directly loads and runs **Qwen2.5-0.5B-Instruct** (`FP32` and offline `Q8_0` `.minf v2` via zero-copy `mmap`). It implements a pure-C++ **Qwen2 Byte-Level BPE Tokenizer** (100% parity with HuggingFace across 1,758+ test cases), **AVX2 + FMA + OpenMP** compute kernels, **`Q8_0` integer SIMD (`_mm256_maddubs_epi16`)**, **PagedAttention KV Cache with Copy-on-Write prefix sharing**, and **strict zero-heap-allocation decode**.
+![CI](https://github.com/your-org/mini-infer/actions/workflows/ci.yml/badge.svg)
+
+`mini-infer` is a dependency-free, modern **C++20** Transformer inference engine built from scratch that directly loads and runs **Qwen2.5-0.5B-Instruct**, **Qwen2.5-1.5B-Instruct**, and **Llama-3.2-1B-Instruct** (`FP32` and offline `Q8_0` `.minf v2` via zero-copy `mmap`). It implements a pure-C++ **Qwen2 & Llama-3 (`tiktoken`) Byte-Level BPE Tokenizer** (100.0% parity with HuggingFace across 3,000+ test cases), **Llama-3 piecewise frequency RoPE scaling**, **AVX2 + FMA + OpenMP** compute kernels, **`Q8_0` integer SIMD (`_mm256_maddubs_epi16`)**, **PagedAttention KV Cache with Copy-on-Write prefix sharing**, and **strict zero-heap-allocation decode**.
+
+## Supported Models (Verified Real-Model Matrix)
+
+Measured on **Intel Core i5-13500HX (6P + 8E, 24 MB L3, AVX2 + FMA)**, `p=128, n=64`, `Q8_0` `t=4` P-core affinity (`High`, `0x0FFF`):
+
+| Model | Arch / GQA | `Q8_0` Weight MB (`mmap`) | HF FP32 Max L2 Err / Greedy | Tokenizer Parity vs HF | `Q8_0` PPL Diff | Prefill (`t=4`) | Decode (`t=4`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen2.5-0.5B-Instruct`** | 24L, `d=896`, 14:2, QKV bias | **530.24 MB** (`3.55x`) | `6.083e-6` / **`32/32`** | **`1,758/1,758`** (100%) | **`0.7893%`** | **204.64 tok/s** (20t peak `368.52`) | **52.69 tok/s** (sweep peak `54.48`) |
+| **`Llama-3.2-1B-Instruct`** | 16L, `d=2048`, 32:8, Llama-3 RoPE | **1,326.07 MB** (`3.54x`) | `2.135e-6` / **`32/32`** | **`1,290/1,290`** (100%) | **`0.1917%`** | **87.57 tok/s** | **25.02 tok/s** |
+| **`Qwen2.5-1.5B-Instruct`** | 28L, `d=1536`, 12:2, QKV bias | **1,656.62 MB** (`3.55x`) | `3.239e-5` / **`32/32`** | **`1,250/1,250`** (100%) | **`1.0143%`** | **61.32 tok/s** | **20.07 tok/s** |
+
+> *Effective DDR5 Decode Bandwidth Consistency*: `530×52.7 ≈ 27.3 GB/s`, `1326×25.0 ≈ 32.4 GB/s`, `1657×20.1 ≈ 32.5 GB/s` — confirming decode throughput scales inversely with `Q8_0` weight size right against the DRAM bandwidth ceiling.
+
+*(Cross-platform CI configured via [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for `ubuntu-latest` GCC and `windows-latest` MSYS2 MinGW64 `-Werror` builds + `mini_infer_tests`.)*
 
 ---
 
@@ -61,6 +77,17 @@ Measured on **13th Gen Intel Core i5-13500HX (6P + 8E = 20 Threads, 24 MB L3, AV
 | :--- | :---: | :---: | :---: | :---: |
 | **`llama.cpp` (`b13418` Alderlake AVX-VNNI)** | 20.62 tok/s | 59.66 ~ 71.97 tok/s | 89.12 (`t=14`) ~ 92.65 (`t=12`) | 423.98 ~ 425.03 tok/s |
 | **`mini-infer` (Portable AVX2 + OpenMP)** | **25.38 tok/s** (**1.23x**) | **54.48 tok/s** (**75.7%–91.3%**) | **54.48 tok/s** (`t=4`, **58.8%–61.1%**) | **368.52 tok/s** (**86.7%–86.9%**) |
+
+### 5. Matched P-Core `B=8` Batched Decode vs `llama-batched-bench` (`Qwen2.5-0.5B-Instruct Q8_0`, `-ngl 0 -npp 128 -ntg 64`)
+
+*(Both engines pinned to P-cores `0x0FFF`, `High` priority to avoid Win11 EcoQoS background throttling)*
+
+| Threads | Batch (`B`) | `llama-batched-bench` (`AVX-VNNI`) | `mini-infer` (Portable AVX2) | `mini-infer / llama.cpp` |
+| :---: | :---: | :---: | :---: | :---: |
+| **`t = 4`** | `B = 1` | 43.24 tok/s | **49.77 tok/s** | **1.15x** |
+| **`t = 4`** | **`B = 8`** | 181.49 tok/s | **169.38 tok/s** (`3.40x` scaling) | **93.3%** |
+| **`t = 12`** | `B = 1` | 77.12 tok/s | 43.33 tok/s | 56.2% |
+| **`t = 12`** | **`B = 8`** | 281.55 tok/s | **217.56 tok/s** (**`5.02x` scaling**) | **77.3%** |
 
 ## Verified Batched Serving & Paged KV Benchmarks (Phase 6 / 8)
 
@@ -147,14 +174,18 @@ cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
-### 2. Download `Qwen2.5-0.5B-Instruct`, Export `.minf v2`, Inspect CRC32 & Chat
+### 2. Export `.minf v2` (Qwen2.5 & Llama-3.2), Inspect CRC32 & Chat
 ```powershell
-huggingface-cli download Qwen/Qwen2.5-0.5B-Instruct --local-dir models/Qwen2.5-0.5B-Instruct
+# Qwen2.5-0.5B / 1.5B-Instruct (streaming exporter keeps RAM < 1 GB)
 python tools/export_hf.py --hf-dir models/Qwen2.5-0.5B-Instruct --out models/qwen2.5-0.5b-instruct-fp32.minf --quant fp32
 python tools/export_hf.py --hf-dir models/Qwen2.5-0.5B-Instruct --out models/qwen2.5-0.5b-instruct-q8_0.minf --quant q8_0
+python tools/export_hf.py --hf-dir models/Qwen2.5-1.5B-Instruct --out models/qwen2.5-1.5b-instruct-q8_0.minf --quant q8_0
+
+# Llama-3.2-1B-Instruct (auto-sets kMinfFlagLlama3Rope + kMinfFlagLlama3Tokenizer; auto-detects Llama-3 Instruct chat template)
+python tools/export_hf.py --hf-dir models/Llama-3.2-1B-Instruct --out models/llama-3.2-1b-instruct-q8_0.minf --quant q8_0
 
 .\build\mini_infer_cli.exe --model models/qwen2.5-0.5b-instruct-q8_0.minf --inspect
-.\build\mini_infer_cli.exe --model models/qwen2.5-0.5b-instruct-q8_0.minf --chat --backend int8 --threads 4 --max-tokens 192
+.\build\mini_infer_cli.exe --model models/llama-3.2-1b-instruct-q8_0.minf --chat --backend int8 --threads 4 --max-tokens 192
 ```
 
 ### 3. Run All Verification Gates & Benchmarks

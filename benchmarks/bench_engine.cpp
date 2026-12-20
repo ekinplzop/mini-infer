@@ -274,9 +274,11 @@ void write_json_report(
 int main(int argc, char** argv) {
     std::string fp32_path = "models/qwen2.5-0.5b-instruct-fp32.minf";
     std::string q8_path   = "models/qwen2.5-0.5b-instruct-q8_0.minf";
+    std::string single_q8_path;
     std::string json_path = "build/bench_phase5.json";
     int32_t prompt_len = 128;
     int32_t gen_len = 64;
+    int32_t single_threads = 4;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -284,6 +286,10 @@ int main(int argc, char** argv) {
             fp32_path = argv[++i];
         } else if (arg == "--q8-model" && i + 1 < argc) {
             q8_path = argv[++i];
+        } else if (arg == "--single-q8" && i + 1 < argc) {
+            single_q8_path = argv[++i];
+        } else if (arg == "--threads" && i + 1 < argc) {
+            single_threads = std::stoi(argv[++i]);
         } else if (arg == "--json" && i + 1 < argc) {
             json_path = argv[++i];
         } else if (arg == "--prompt-len" && i + 1 < argc) {
@@ -291,6 +297,25 @@ int main(int argc, char** argv) {
         } else if (arg == "--gen-len" && i + 1 < argc) {
             gen_len = std::stoi(argv[++i]);
         }
+    }
+
+    if (!single_q8_path.empty()) {
+        if (!std::filesystem::exists(single_q8_path)) {
+            std::cerr << "Missing Q8_0 .minf model: " << single_q8_path << "\n";
+            return 1;
+        }
+        auto m = LlamaModel::load_from_minf(single_q8_path, BackendType::AVX2_INT8, false);
+        EndToEndRow r = bench_model_once(*m, single_q8_path, BackendType::AVX2_INT8, single_threads, prompt_len, gen_len, 2);
+        std::cout << std::fixed << std::setprecision(2)
+                  << "[single-q8] model=" << single_q8_path
+                  << " threads=" << single_threads
+                  << " p=" << prompt_len << " n=" << gen_len
+                  << " weight_mb=" << r.weight_mb
+                  << " prefill_ms=" << r.prefill_ms
+                  << " prefill_tok_s=" << r.prefill_tok_s
+                  << " decode_ms=" << r.decode_ms
+                  << " decode_tok_s=" << r.decode_tok_s << "\n";
+        return 0;
     }
 
     if (!std::filesystem::exists(fp32_path) || !std::filesystem::exists(q8_path)) {

@@ -146,9 +146,9 @@ flowchart LR
 3. 对照本文件的 Gate 逐条打勾，写 `docs/reviews/review-N.md`，打 tag `review-N`。
 4. 产出一段"给执行方的下一步指令"，由用户转发。
 
-## 6. 简历条目草稿（数字在 Phase 5/6 实测后回填）
+## 6. 简历条目草稿（已回填真实实测数据；完整三版简历见 [ARCHITECTURE_AND_INTERVIEW.md](ARCHITECTURE_AND_INTERVIEW.md)）
 
-- 使用 C++20 从零实现 LLM 推理引擎，可直接加载 Qwen2.5-0.5B 真实权重（mmap 零拷贝），手写 byte-level BPE 分词器，logits 与 HuggingFace 逐层对齐（最大相对误差 < 1e-3），greedy 输出逐 token 一致。
-- 实现 PagedAttention 分页 KV Cache（块池 + 页表 + 引用计数 + 写时复制前缀共享）与 Continuous Batching 调度器（接纳/抢占），相同内存下并发数提升 **X 倍**，batch=8 时吞吐提升 **Y 倍**。
-- 实现 Q8_0 分组对称量化与 AVX2 `maddubs` 整数点积核 + OpenMP 并行，权重内存降低 3.55 倍，decode 速度为 FP32 朴素实现的 **Z 倍**，达到同配置 llama.cpp 的 **W%**；Arena 内存池使 decode 循环零堆分配。
-- （可选）CUDA 后端：Q8 GEMV 与 paged attention kernel，RTX 4050 上 decode 达到 **V tok/s**。
+- 使用 C++20 从零实现 LLM 推理引擎，可直接加载 Qwen2.5-0.5B-Instruct 真实权重（`.minf v2` `mmap` 零拷贝），手写 byte-level BPE 分词器（`1,758/1,758` 与 HF 零误差对齐），全 26 层 logits/hidden 与 HuggingFace 逐层最大 L2 相对误差 **`6.08e-6`**，32 步 greedy 输出 **`32/32`** 逐 token 一致。
+- 实现 PagedAttention 分页 KV Cache（6 维块池 + 页表 + 引用计数 + 尾块 CoW 前缀共享）与 Continuous Batching 调度器（接纳/抢占重算 + `forward_batch_decode`），固定 `64 MB` KV 池并发容量提升 **`16.0x`**（物理利用率守恒 `<= 1.0`），`B=8` Batched Decode 满血吞吐达 **`238.00 tok/s`（`4.70x` vs 串行 GEMV）**，相对 Batched Static 吞吐提升 **`1.48x~2.51x`**，`180`-token 共享前缀净节省 **`73.08%`** 峰值 KV 内存（`104 -> 28` 块）并加速 TTFT **`10.11x`**。
+- 实现 `Q8_0` 分组对称量化与 AVX2 `maddubs` 整数点积核 + OpenMP `nb` 外层 L1 复用分块及融合算子，权重内存降低 **`3.55x`**（`1,884.59 MB -> 530.24 MB`，PPL 差 **`0.7893%`**），decode 速度 **`54.48 tok/s`**（为 FP32 朴素实现的 **`20.22x`**），同配置对比 `llama.cpp (b13418)` 单线程反超 **`1.23x`**、`t=4` 达 **`75.7%~91.3%`**、`t=20` Prefill 达 **`86.8%`**；`ArenaScope` + 最小堆 `Sampler` 经全局 `operator new` 钩子实测 **64 步 decode 严格 `0` 堆分配**。
+- （Phase 7 可选扩展）CUDA 后端：Q8 GEMV 与 paged attention kernel。

@@ -295,3 +295,42 @@ code.todo            INFO   0 TODO/FIXME/stub markers
 docs.progress        PASS   updated 0.0 h ago
 tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 0, deleted test files: 0
 ```
+
+
+---
+
+## Phase 9 — 跨家族多模型泛化（`Qwen2.5-1.5B` + `Llama-3.2-1B`）、`B=8` `llama.cpp` 对标与 CI 就绪
+
+- **完成内容**：
+  1. **Task 1 — 清理 `ROADMAP.md` 占位符 & 补齐同绑 P 核 `B=8` 对比 `llama.cpp (b13418)`**：
+     - 更新 [ROADMAP.md](file:///d:/Antigravity%20IDE/Code/mini-infer/docs/ROADMAP.md) 第 6 节全部 `X/Y/Z/W` 占位符为真实实测值。
+     - 定位并验证 Win11 后台 EcoQoS 将 `mini_infer_phase6.exe` 调度至降频/E 核导致 `B=8` 仅 `63 tok/s`，同口径绑定 P 核（`0x0FFF`, `High`, `p=128, n=64`, `-ngl 0`）对比官方 `llama-batched-bench.exe`：
+       - `t=4`：`B=1` **`49.77 vs 43.24 tok/s`**（**`1.15x`**）；`B=8` **`169.38 vs 181.49 tok/s`**（**`93.3%`** of AVX-VNNI）；
+       - `t=12`：`B=1` `43.33 vs 77.12 tok/s`（`56.2%`）；`B=8` **`217.56 vs 281.55 tok/s`**（**`5.02x`** 扩缩，**`77.3%`** of AVX-VNNI）。
+  2. **Task 2 — 零破坏扩展跨家族支持（`MinfHeader` 严格保持 64B）**：
+     - [minf_format.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/minf_format.h) 新增 `kMinfFlagLlama3Rope = 1u << 2`、`kMinfFlagLlama3Tokenizer = 1u << 3`；旧 `qwen2.5-0.5b` `.minf` 与 `tiny_model.minf` **无需重导**直接通过全部测试。
+     - [llama_model.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/model/llama_model.cpp) 实现 `double` 精度 `compute_rope_inv_freq`（完全匹配 HF `_compute_llama3_parameters` 三段波长平滑公式，从 `"model.rope_scaling"` FP32 `[4]` 加载）。
+     - [tokenizer.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/engine/tokenizer.cpp) 新增 `TokenizerProfile::LLAMA3`（跳过 NFC、`\\p{N}{1,3}`、动态识别 `<|eot_id|>` / `<|end_of_text|>`、256B 首字节查表加速）。
+     - [main.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/cli/main.cpp) `--chat` 自动识别 ChatML 与 Llama-3 Instruct 模板并保留增量 KV 复用。
+     - [export_hf.py](file:///d:/Antigravity%20IDE/Code/mini-infer/tools/export_hf.py) 重构为按张量流式读取/量化写入（控制峰值内存 `< 2 GB`），支持 `--max-seq-len` 与自动探测 Llama-3 flags。
+     - [test_all.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/tests/test_all.cpp) 新增 `test_llama3_rope_and_tokenizer_profile`（`13/13` 全过，零警告，64 步 Decode 仍严格 `0` 堆分配）。
+  3. **Task 3 — 双新模型真实权重导出与全套 Golden 门禁证据**（ModelScope CDN 下载，HF 直连被重置）：
+     - **`Qwen2.5-1.5B-Instruct`**（`28L, dim=1536, GQA 12:2, qkv_bias=True, tie=1`）：
+       - `--inspect`：FP32 `5892.76 MB` (`341/341`)、Q8_0 `1660.58 MB` (`341/341`)；
+       - Tokenizer：[tokenizer_cases.py](file:///d:/Antigravity%20IDE/Code/mini-infer/tools/tokenizer_cases.py) **`1250/1250`** encode/decode/streaming 100.0% 一致；
+       - HF FP32 对齐：31 张量最大 L2 相对误差 **`3.239e-05`**（`< 1e-3`），Greedy **`32/32`** 一致；
+       - `eval_ppl.py`（259 tok）：FP32 `44.234514` vs Q8_0 `43.785827`（相对差 **`1.0143% < 1.5%`**）；
+       - 两轮 `--chat`：`reusing 50 KV tokens` → 精准召回 `星海C++20`（`kv_len=75`）。
+     - **`Llama-3.2-1B-Instruct`**（`16L, dim=2048, GQA 32:8, rope_type=llama3, flags=0xe, tie=1`）：
+       - `--inspect`：FP32 `4719.69 MB` (`150/150`)、Q8_0 `1331.51 MB` (`150/150`)；
+       - Tokenizer：**`1290/1290`** encode/decode/streaming 100.0% 一致（含修复 Python 工具优先选用最新编译二进制与 `clean_up_tokenization_spaces=False`）；
+       - HF FP32 对齐：19 张量最大 L2 相对误差 **`2.135e-06`**（`< 1e-3`），Greedy **`32/32`** 一致；
+       - `eval_ppl.py`（285 tok）：FP32 `58.821733` vs Q8_0 `58.934492`（相对差 **`0.1917% < 1.5%`**）；
+       - 两轮 `--chat`：自动启用 Llama-3 Instruct 模板（仅首轮含 `<|begin_of_text|>`，`<|eot_id|>` 停机），`reusing 45 KV tokens` → 精准召回 `星海C++20`（`kv_len=71`）。
+     - **三模型 `Q8_0` 实测性能矩阵（`p=128, n=64`, P 核 `t=4`）**：
+       - `Qwen2.5-0.5B-Instruct`（`530.24 MB`）：Prefill **`204.64 tok/s`**，Decode **`52.69 tok/s`**（`t=20`: Prefill `122.83`, Decode `22.50`）
+       - `Llama-3.2-1B-Instruct`（`1326.07 MB`）：Prefill **`87.57 tok/s`**，Decode **`25.02 tok/s`**（`t=20`: Prefill `53.95`, Decode `15.22`）
+       - `Qwen2.5-1.5B-Instruct`（`1656.62 MB`）：Prefill **`61.32 tok/s`**，Decode **`20.07 tok/s`**（`t=20`: Prefill `40.31`, Decode `11.23`）
+  4. **Task 4 — 开源 CI 与文档同步**：
+     - 新增 [ci.yml](file:///d:/Antigravity%20IDE/Code/mini-infer/.github/workflows/ci.yml)（`ubuntu-latest` GCC + `windows-latest` MSYS2 MinGW64 `-Werror` 构建与 `mini_infer_tests`），并将 `-Wa,-muse-unaligned-vector-move` 限制在 `MINGW` 条件分支。
+     - 同步更新 `README.md`、`docs/DESIGN.md`、`docs/ARCHITECTURE_AND_INTERVIEW.md` 与 `docs/PROGRESS.md`。

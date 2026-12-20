@@ -10,8 +10,10 @@ constexpr uint32_t kMinfMagic     = 0x464E494D; // 'MINF' little-endian
 constexpr uint32_t kMinfVersion   = 1;          // v1 legacy sequential layout
 constexpr uint32_t kMinfVersionV2 = 2;          // v2 explicit tensor directory layout
 
-constexpr uint32_t kMinfFlagHasQKVBias     = 1u << 0;
-constexpr uint32_t kMinfFlagHasTokenizerV2 = 1u << 1;
+constexpr uint32_t kMinfFlagHasQKVBias      = 1u << 0;
+constexpr uint32_t kMinfFlagHasTokenizerV2  = 1u << 1;
+constexpr uint32_t kMinfFlagLlama3Rope      = 1u << 2;
+constexpr uint32_t kMinfFlagLlama3Tokenizer = 1u << 3;
 
 enum class MinfDType : uint32_t {
     FP32 = 0,

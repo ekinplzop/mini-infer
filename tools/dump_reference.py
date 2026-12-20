@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-Phase 3: Run HuggingFace Qwen2.5-0.5B-Instruct in FP32 and dump:
+Phase 3/9: Run a HuggingFace CausalLM (Qwen2 / Llama-3) in FP32 and dump:
   - embedding.npy
-  - layer_00.npy .. layer_23.npy
+  - layer_00.npy .. layer_{N-1}.npy
   - final_norm.npy
   - logits.npy
-  - meta.json (prompt_tokens, greedy_32_tokens, greedy_32_text)
+  - meta.json (prompt_tokens, greedy_N_tokens, greedy_N_text)
 """
 
+import argparse
 import json
 from pathlib import Path
 
@@ -16,10 +17,35 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 
+def build_default_prompt(tokenizer) -> str:
+    vocab = tokenizer.get_vocab()
+    if "<|start_header_id|>" in vocab and "<|eot_id|>" in vocab:
+        return (
+            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+            "You are a helpful assistant.<|eot_id|>"
+            "<|start_header_id|>user<|end_header_id|>\n\n"
+            "你好，请用一句话介绍什么是计算机。<|eot_id|>"
+            "<|start_header_id|>assistant<|end_header_id|>\n\n"
+        )
+    return (
+        "<|im_start|>user\n"
+        "你好，请用一句话介绍什么是计算机。"
+        "<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
-    model_dir = root / "models" / "Qwen2.5-0.5B-Instruct"
-    out_dir = root / "tests" / "golden_hf"
+    parser = argparse.ArgumentParser(description="Dump HF FP32 golden layer outputs and greedy tokens")
+    parser.add_argument("--hf-dir", default=str(root / "models" / "Qwen2.5-0.5B-Instruct"))
+    parser.add_argument("--out-dir", default=str(root / "tests" / "golden_hf"))
+    parser.add_argument("--prompt", default="", help="Optional explicit prompt string (auto-template if empty)")
+    parser.add_argument("--max-new-tokens", type=int, default=32)
+    args = parser.parse_args()
+
+    model_dir = Path(args.hf_dir)
+    out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"Loading HF model in FP32 from {model_dir}...")
@@ -32,12 +58,7 @@ def main():
     )
     model.eval()
 
-    prompt_text = (
-        "<|im_start|>user\n"
-        "你好，请用一句话介绍什么是计算机。"
-        "<|im_end|>\n"
-        "<|im_start|>assistant\n"
-    )
+    prompt_text = args.prompt if args.prompt else build_default_prompt(tokenizer)
     prompt_tokens = tokenizer.encode(prompt_text, add_special_tokens=False)
     input_ids = torch.tensor([prompt_tokens], dtype=torch.long)
 
@@ -69,7 +90,7 @@ def main():
         next_id = int(np.argmax(last_logits))
         greedy_tokens.append(next_id)
 
-        for _ in range(31):
+        for _ in range(max(0, args.max_new_tokens - 1)):
             step_in = torch.tensor([[next_id]], dtype=torch.long)
             step_out = model(input_ids=step_in, past_key_values=past, use_cache=True)
             past = step_out.past_key_values
@@ -100,7 +121,7 @@ def main():
 
     print(f"Saved HF golden references to {out_dir}")
     print(f"Prompt tokens ({len(prompt_tokens)}): {prompt_tokens}")
-    print(f"HF 32 greedy tokens: {greedy_tokens}")
+    print(f"HF {args.max_new_tokens} greedy tokens: {greedy_tokens}")
     print(f"HF decoded text: {decoded_text!r}")
 
 

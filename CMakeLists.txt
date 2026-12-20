@@ -32,7 +32,8 @@ if(MSVC)
     target_compile_options(mini_infer_core PUBLIC /W4 /arch:AVX2 /O2)
 else()
     target_compile_options(mini_infer_core PUBLIC
-        -Wall -Wextra -Wpedantic -Wa,-muse-unaligned-vector-move
+        -Wall -Wextra -Wpedantic
+        $<$<BOOL:${MINGW}>:-Wa,-muse-unaligned-vector-move>
         $<$<CONFIG:Release>:-O3 -mavx2 -mfma>
         $<$<CONFIG:RelWithDebInfo>:-O2 -mavx2 -mfma>
         $<$<CONFIG:Debug>:-O0 -g -mavx2 -mfma>

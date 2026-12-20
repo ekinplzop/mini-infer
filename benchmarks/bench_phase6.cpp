@@ -26,7 +26,10 @@ struct Phase6Args {
     std::string model_fp32_path;
     std::string out_json_path = "build/bench_phase6.json";
     int32_t threads = 0; // 0 = auto-tune across {4, 6, 8, 12}
+    int32_t ctx = 128;
+    int32_t steps = 64;
     bool skip_bench = false;
+    bool bench_b8 = false;
 };
 
 Phase6Args parse_args(int argc, char** argv) {
@@ -41,8 +44,14 @@ Phase6Args parse_args(int argc, char** argv) {
             args.out_json_path = argv[++i];
         } else if (a == "--threads" && i + 1 < argc) {
             args.threads = std::stoi(argv[++i]);
+        } else if (a == "--ctx" && i + 1 < argc) {
+            args.ctx = std::stoi(argv[++i]);
+        } else if (a == "--steps" && i + 1 < argc) {
+            args.steps = std::stoi(argv[++i]);
         } else if (a == "--skip-bench") {
             args.skip_bench = true;
+        } else if (a == "--bench-b8") {
+            args.bench_b8 = true;
         }
     }
     return args;
@@ -296,6 +305,23 @@ int main(int argc, char** argv) {
 
     std::cout << "Loading Q8_0 model from " << args.model_q8_path << "..." << std::endl;
     auto model_q8 = LlamaModel::load_from_minf(args.model_q8_path, BackendType::AVX2_INT8, true);
+
+    if (args.bench_b8) {
+        const int32_t th = (args.threads > 0) ? args.threads : 4;
+        omp_set_num_threads(th);
+        const double ms_b1 = measure_batch_decode_ms(*model_q8, 1, args.ctx, args.steps, true);
+        const double ms_b8 = measure_batch_decode_ms(*model_q8, 8, args.ctx, args.steps, true);
+        const double tok_b1 = 1000.0 / ms_b1;
+        const double tok_b8 = 8.0 * 1000.0 / ms_b8;
+        std::cout << std::fixed << std::setprecision(2)
+                  << "[bench-b8] threads=" << th
+                  << " p=" << args.ctx << " n=" << args.steps
+                  << " | B=1: " << tok_b1 << " tok/s (" << ms_b1 << " ms/step)"
+                  << " | B=8: " << tok_b8 << " tok/s (" << ms_b8 << " ms/step)"
+                  << " | scaling=" << (tok_b8 / tok_b1) << "x\n";
+        return 0;
+    }
+
     const Gate1Result g1_q8 = run_gate1_parity(*model_q8, "Qwen2.5-0.5B-Instruct Q8_0");
 
     Gate1Result g1_fp32{};

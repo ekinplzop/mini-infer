@@ -5,6 +5,7 @@ FP32 and Q8_0 on >= 256 tokens of real Chinese + English text.
 Passes (exit 0) iff |PPL(Q8_0) - PPL(FP32)| / PPL(FP32) < 0.01 (1%).
 """
 
+import argparse
 import re
 import struct
 import subprocess
@@ -21,10 +22,10 @@ def find_cli_exe(root: Path) -> Path:
         root / "build" / "mini_infer_cli",
         root / "build" / "audit" / "mini_infer_cli",
     ]
-    for c in candidates:
-        if c.exists():
-            return c
-    raise FileNotFoundError(f"Could not find mini_infer_cli binary in {candidates}")
+    existing = [c for c in candidates if c.exists()]
+    if not existing:
+        raise FileNotFoundError(f"Could not find mini_infer_cli binary in {candidates}")
+    return max(existing, key=lambda p: p.stat().st_mtime)
 
 
 def run_ppl(cli_exe: Path, model_path: Path, backend: str, tok_bin: Path, threads: int = 8) -> float:
@@ -48,9 +49,16 @@ def run_ppl(cli_exe: Path, model_path: Path, backend: str, tok_bin: Path, thread
 
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
-    model_dir = root / "models" / "Qwen2.5-0.5B-Instruct"
-    fp32_minf = root / "models" / "qwen2.5-0.5b-instruct-fp32.minf"
-    q8_minf = root / "models" / "qwen2.5-0.5b-instruct-q8_0.minf"
+    parser = argparse.ArgumentParser(description="Evaluate Teacher-Forced PPL of FP32 vs Q8_0 .minf models")
+    parser.add_argument("--hf-dir", default=str(root / "models" / "Qwen2.5-0.5B-Instruct"))
+    parser.add_argument("--fp32-model", default=str(root / "models" / "qwen2.5-0.5b-instruct-fp32.minf"))
+    parser.add_argument("--q8-model", default=str(root / "models" / "qwen2.5-0.5b-instruct-q8_0.minf"))
+    parser.add_argument("--max-diff", type=float, default=0.01, help="Max relative PPL diff (default 0.01 = 1%)")
+    args = parser.parse_args()
+
+    model_dir = Path(args.hf_dir)
+    fp32_minf = Path(args.fp32_model)
+    q8_minf = Path(args.q8_model)
 
     for p in (model_dir, fp32_minf, q8_minf):
         if not p.exists():
@@ -89,10 +97,10 @@ def main() -> int:
 
     rel_diff = abs(ppl_q8 - ppl_fp32) / ppl_fp32
     print(f"PPL comparison: FP32={ppl_fp32:.6f}, Q8_0={ppl_q8:.6f}, rel_diff={rel_diff * 100:.4f}%")
-    if rel_diff < 0.01:
-        print("[PASS] Phase 5 PPL Gate: Q8_0 vs FP32 relative difference < 1%!")
+    if rel_diff < args.max_diff:
+        print(f"[PASS] Phase 5/9 PPL Gate: Q8_0 vs FP32 relative difference < {args.max_diff * 100:.2f}%!")
         return 0
-    print("[FAIL] Phase 5 PPL Gate: relative difference >= 1%")
+    print(f"[FAIL] Phase 5/9 PPL Gate: relative difference >= {args.max_diff * 100:.2f}%")
     return 1
 
 

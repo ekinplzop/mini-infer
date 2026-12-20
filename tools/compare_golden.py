@@ -10,6 +10,7 @@ Exits 0 iff:
   - All 32 greedy generated tokens match HF 100%
 """
 
+import argparse
 import json
 import subprocess
 import sys
@@ -25,10 +26,10 @@ def find_cli_exe(root: Path) -> Path:
         root / "build" / "audit" / "mini_infer_cli",
         root / "build" / "mini_infer_cli",
     ]
-    for c in candidates:
-        if c.exists():
-            return c
-    raise FileNotFoundError(f"Could not find mini_infer_cli binary in {candidates}")
+    existing = [c for c in candidates if c.exists()]
+    if not existing:
+        raise FileNotFoundError(f"Could not find mini_infer_cli binary in {candidates}")
+    return max(existing, key=lambda p: p.stat().st_mtime)
 
 
 def metrics(cpp_arr: np.ndarray, hf_arr: np.ndarray) -> tuple[float, float, float, float]:
@@ -43,9 +44,17 @@ def metrics(cpp_arr: np.ndarray, hf_arr: np.ndarray) -> tuple[float, float, floa
 
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
-    golden_dir = root / "tests" / "golden_hf"
-    minf_path = root / "models" / "qwen2.5-0.5b-instruct-fp32.minf"
-    dump_dir = root / "build" / "golden_cpp_dump"
+    parser = argparse.ArgumentParser(description="Compare mini_infer_cli layer outputs and greedy tokens vs HF")
+    parser.add_argument("--golden-dir", default=str(root / "tests" / "golden_hf"))
+    parser.add_argument("--model", default=str(root / "models" / "qwen2.5-0.5b-instruct-fp32.minf"))
+    parser.add_argument("--dump-dir", default=str(root / "build" / "golden_cpp_dump"))
+    parser.add_argument("--backend", default="avx2", choices=["naive", "avx2", "int8"])
+    parser.add_argument("--max-tokens", type=int, default=32)
+    args = parser.parse_args()
+
+    golden_dir = Path(args.golden_dir)
+    minf_path = Path(args.model)
+    dump_dir = Path(args.dump_dir)
 
     if not (golden_dir / "meta.json").exists():
         print(f"[FAIL] Missing HF golden data in {golden_dir}. Run tools/dump_reference.py first.")
@@ -64,8 +73,8 @@ def main() -> int:
         str(cli_exe),
         "--model", str(minf_path),
         "--tokens", prompt_csv,
-        "--backend", "avx2",
-        "--max-tokens", "32",
+        "--backend", args.backend,
+        "--max-tokens", str(args.max_tokens),
         "--temp", "0",
         "--dump", str(dump_dir),
     ]
@@ -113,13 +122,13 @@ def main() -> int:
 
     with open(dump_dir / "greedy_tokens.json", "r", encoding="utf-8") as f:
         cpp_gen = json.load(f)["generated_tokens"]
-    hf_gen = meta["greedy_32_tokens"]
+    hf_gen = meta["greedy_32_tokens"][:args.max_tokens]
     matches = sum(1 for a, b in zip(cpp_gen, hf_gen) if a == b)
-    tokens_ok = (len(cpp_gen) == 32) and (cpp_gen == hf_gen)
+    tokens_ok = (len(cpp_gen) == len(hf_gen)) and (cpp_gen == hf_gen)
     if not tokens_ok:
         all_ok = False
 
-    print(f"Greedy 32-token match: {matches}/32")
+    print(f"Greedy {len(hf_gen)}-token match: {matches}/{len(hf_gen)}")
     print(f"  HF : {hf_gen}")
     print(f"  C++: {cpp_gen}")
     print(f"  Decoded text (HF): {meta['greedy_32_text']!r}")
