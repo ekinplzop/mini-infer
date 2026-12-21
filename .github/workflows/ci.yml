@@ -16,7 +16,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ninja-build cmake g++
 
       - name: Configure (Release, -Werror)
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-Werror"
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMINI_INFER_WERROR=ON
 
       - name: Build
         run: cmake --build build -j
@@ -34,15 +34,21 @@ jobs:
 
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+
+      - name: Ensure OpenMP runtime (libgomp) is installed
+        run: |
+          if pacman -Si mingw-w64-ucrt-x86_64-libgomp >/dev/null 2>&1; then
+            pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-libgomp
+          fi
 
       - name: Configure (Release, -Werror)
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-Werror"
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMINI_INFER_WERROR=ON
 
       - name: Build
         run: cmake --build build -j

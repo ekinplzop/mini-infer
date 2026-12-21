@@ -9,6 +9,8 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+option(MINI_INFER_WERROR "Treat compiler warnings as errors" OFF)
+
 find_package(OpenMP REQUIRED)
 
 add_library(mini_infer_core STATIC
@@ -29,10 +31,11 @@ target_include_directories(mini_infer_core PUBLIC
 )
 
 if(MSVC)
-    target_compile_options(mini_infer_core PUBLIC /W4 /arch:AVX2 /O2)
+    target_compile_options(mini_infer_core PUBLIC /W4 /arch:AVX2 /O2 $<$<BOOL:${MINI_INFER_WERROR}>:/WX>)
 else()
     target_compile_options(mini_infer_core PUBLIC
         -Wall -Wextra -Wpedantic
+        $<$<BOOL:${MINI_INFER_WERROR}>:-Werror>
         $<$<BOOL:${MINGW}>:-Wa,-muse-unaligned-vector-move>
         $<$<CONFIG:Release>:-O3 -mavx2 -mfma>
         $<$<CONFIG:RelWithDebInfo>:-O2 -mavx2 -mfma>
