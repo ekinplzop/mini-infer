@@ -367,3 +367,25 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 4, d
   2. [tokenizer.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/engine/tokenizer.cpp) `Tokenizer::load_bpe()` 动态 EOS 识别补齐 `"<|eom_id|>"`（对齐 `Llama-3.2-1B-Instruct/config.json` 全部 3 个 `eos_token_id`: `128001, 128008, 128009`），并在 `test_llama3_rope_and_tokenizer_profile` 中新增对应断言（未修改或删除任何既有断言）。
   3. 同步更新 [README.md](file:///d:/Antigravity%20IDE/Code/mini-infer/README.md)（Mermaid 架构图与目录树 `Pure-C++ Qwen2 & Llama-3 BPE`、`13 unit test suites`、文档表 `Phase 0–9`）与 [ARCHITECTURE_AND_INTERVIEW.md](file:///d:/Antigravity%20IDE/Code/mini-infer/docs/ARCHITECTURE_AND_INTERVIEW.md)（简历版本 B 第 3–4 条同步双家族三模型 `5,440` 累计分词用例与 `N=10` 抢占/CoW `10/10` 连续批处理一致性验证及双平台 CI）。
   4. 将 `docs/reviews/review-5.md` 纳入版本库，执行 `scripts/audit.ps1 -Since review-5` 并封版标签 `v1.1.0`。
+
+### `v1.1.0` `scripts/audit.ps1 -Since review-5` 汇总表
+
+```text
+Check                Status Detail
+-----                ------ ------
+git.history          PASS   17 commits, phase tags: phase-0,phase-2,phase-3,phase-4,phase-5,phase-6,phase-8,phase-9
+git.worktree         PASS   clean
+cmake.sources        PASS   14 sources all present
+build.configure      PASS   ok
+build.compile        PASS   ok, 0 warning lines
+tests.unit           PASS   exit 0 (13/13 test suites passed)
+golden.hf            PASS   exit 0, see build\audit\golden.log
+golden.tokenizer     PASS   exit 0 (1250/1250 exact match)
+golden.phase6        PASS   exit 0, see build\audit\phase6.log
+claims.unverified    PASS   claims consistent with golden status
+zero-alloc.static    WARN   73 heap-alloc sites in hot dirs (must be outside decode loop)
+simd.silent-fallback WARN   1 calls to *_naive inside SIMD files
+code.todo            INFO   0 TODO/FIXME/stub markers
+docs.progress        PASS   updated 0.0 h ago
+tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 0, deleted test files: 0
+```
