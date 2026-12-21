@@ -1,6 +1,6 @@
 # mini-infer: High-Performance C++20 LLM Inference Engine
 
-![CI](https://github.com/your-org/mini-infer/actions/workflows/ci.yml/badge.svg)
+![CI](https://github.com/ekinplzop/mini-infer/actions/workflows/ci.yml/badge.svg)
 
 `mini-infer` is a dependency-free, modern **C++20** Transformer inference engine built from scratch that directly loads and runs **Qwen2.5-0.5B-Instruct**, **Qwen2.5-1.5B-Instruct**, and **Llama-3.2-1B-Instruct** (`FP32` and offline `Q8_0` `.minf v2` via zero-copy `mmap`). It implements a pure-C++ **Qwen2 & Llama-3 (`tiktoken`) Byte-Level BPE Tokenizer** (100.0% parity with HuggingFace across 3,000+ test cases), **Llama-3 piecewise frequency RoPE scaling**, **AVX2 + FMA + OpenMP** compute kernels, **`Q8_0` integer SIMD (`_mm256_maddubs_epi16`)**, **PagedAttention KV Cache with Copy-on-Write prefix sharing**, and **strict zero-heap-allocation decode**.
 
