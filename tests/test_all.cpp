@@ -4,6 +4,7 @@
 #include "mini_infer/sampler.h"
 #include "mini_infer/scheduler.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -1147,6 +1148,7 @@ void test_llama3_rope_and_tokenizer_profile() {
         {"<|begin_of_text|>", 256},
         {"<|end_of_text|>",   257},
         {"<|eot_id|>",        258},
+        {"<|eom_id|>",        259},
     };
     std::vector<std::string> merges;
     vocab.push_back("20");
@@ -1181,6 +1183,7 @@ void test_llama3_rope_and_tokenizer_profile() {
 
     // Dynamic EOS detection
     CHECK_TRUE(tok_l.is_eos_token(257) && tok_l.is_eos_token(258), "LLAMA3 EOS tokens not detected");
+    CHECK_TRUE(tok_l.is_eos_token(259), "LLAMA3 <|eom_id|> EOS token not detected");
     CHECK_TRUE(!tok_l.is_eos_token(256), "BOS must not be treated as EOS");
 
     // 3. Round-trip .minf v2 with kMinfFlagLlama3Rope | kMinfFlagLlama3Tokenizer + model.rope_scaling

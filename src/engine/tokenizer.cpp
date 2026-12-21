@@ -465,7 +465,8 @@ void Tokenizer::load_bpe(
             token_to_id_[sp.first] = sp.second;
         }
         if (sp.first == "<|im_end|>" || sp.first == "<|endoftext|>" ||
-            sp.first == "<|eot_id|>" || sp.first == "<|end_of_text|>") {
+            sp.first == "<|eot_id|>" || sp.first == "<|end_of_text|>" ||
+            sp.first == "<|eom_id|>") {
             eos_token_ids_.push_back(sp.second);
         }
     }

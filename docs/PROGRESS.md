@@ -356,3 +356,14 @@ code.todo            INFO   0 TODO/FIXME/stub markers
 docs.progress        PASS   updated 0.0 h ago
 tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 4, deleted test files: 0
 ```
+
+---
+
+## v1.1.0 — Review 5 微打磨与封版
+
+- **依据**：[review-5.md](file:///d:/Antigravity%20IDE/Code/mini-infer/docs/reviews/review-5.md)（Phase 9 四道门禁与双新模型盲测全部一次通过）。
+- **完成内容**：
+  1. [test_all.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/tests/test_all.cpp) 顶部显式补上 `#include <algorithm>`（消除 Linux/libc++ 下 `std::max` 的 CI 隐患）。
+  2. [tokenizer.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/engine/tokenizer.cpp) `Tokenizer::load_bpe()` 动态 EOS 识别补齐 `"<|eom_id|>"`（对齐 `Llama-3.2-1B-Instruct/config.json` 全部 3 个 `eos_token_id`: `128001, 128008, 128009`），并在 `test_llama3_rope_and_tokenizer_profile` 中新增对应断言（未修改或删除任何既有断言）。
+  3. 同步更新 [README.md](file:///d:/Antigravity%20IDE/Code/mini-infer/README.md)（Mermaid 架构图与目录树 `Pure-C++ Qwen2 & Llama-3 BPE`、`13 unit test suites`、文档表 `Phase 0–9`）与 [ARCHITECTURE_AND_INTERVIEW.md](file:///d:/Antigravity%20IDE/Code/mini-infer/docs/ARCHITECTURE_AND_INTERVIEW.md)（简历版本 B 第 3–4 条同步双家族三模型 `5,440` 累计分词用例与 `N=10` 抢占/CoW `10/10` 连续批处理一致性验证及双平台 CI）。
+  4. 将 `docs/reviews/review-5.md` 纳入版本库，执行 `scripts/audit.ps1 -Since review-5` 并封版标签 `v1.1.0`。

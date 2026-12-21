@@ -26,7 +26,7 @@ Measured on **Intel Core i5-13500HX (6P + 8E, 24 MB L3, AVX2 + FMA)**, `p=128, n
 flowchart LR
     HF["HF safetensors + tokenizer.json"] -->|"tools/export_hf.py (--quant fp32|q8_0)"| MINF[".minf v2 (64B Header + 128B Tensor Dir + CRC32)"]
     MINF -->|"mmap zero-copy"| W["FP32 / Q8_0 Weight Views"]
-    REQ["Text Prompt / --chat"] --> TOK["Pure-C++ Qwen2 BPE (NFC + 7-branch Split)"]
+    REQ["Text Prompt / --chat"] --> TOK["Pure-C++ Qwen2 & Llama-3 BPE (NFC/No-NFC + 7-branch Split)"]
     TOK --> FWD["Chunked Prefill (4xM Q8 GEMM) & Decode (Fused QKV/MLP)"]
     W --> FWD
     KV["PagedKVCache (Block Pool + CoW) + ArenaAllocator"] <--> FWD
@@ -212,9 +212,9 @@ mini-infer/
 │   ├── ops/                  # Naive FP32, AVX2+FMA+OpenMP FP32, Q8_0 INT8 L1-tiled GEMM & fused QKV/MLP kernels
 │   ├── kv_cache/             # PagedKVCacheManager (block pool, ref-counting, CoW, parallel GQA batch decode)
 │   ├── model/                # LlamaModel (chunked prefill, zero-alloc decode, forward_batch_decode, Q8_0 mmap)
-│   ├── engine/               # Zero-alloc Top-K/Top-P Sampler, pure-C++ Qwen2 BPE Tokenizer, ContinuousBatchScheduler
+│   ├── engine/               # Zero-alloc Top-K/Top-P Sampler, pure-C++ Qwen2 & Llama-3 BPE Tokenizer, ContinuousBatchScheduler
 │   └── cli/                  # mini_infer_cli (--chat, --inspect, --dump, --tokenize-batch, --eval-ppl)
-├── tests/                    # 12 unit test suites (zero-alloc decode, M=600 prefill, KV conservation, CB parity)
+├── tests/                    # 13 unit test suites (zero-alloc decode, M=600 prefill, KV conservation, CB parity, Llama-3 RoPE/BPE)
 ├── benchmarks/               # bench_engine.cpp (Phase 5) & bench_phase6.cpp (Phase 6 real-model Gates 1-4)
 ├── tools/                    # export_hf.py, dump_reference.py, compare_golden.py, tokenizer_cases.py, eval_ppl.py, verify_phase6.py
 ├── scripts/                  # Reviewer audit harness (audit.ps1)
@@ -228,6 +228,6 @@ mini-infer/
 | Document | Purpose |
 | :--- | :--- |
 | [docs/DESIGN.md](docs/DESIGN.md) | Systems design whitepaper: `.minf v2` byte layout, `ArenaScope` zero-alloc lifecycle, `Q8_0` `maddubs` overflow proof, `PagedKVCache` CoW state machine & Roofline analysis |
-| [docs/ARCHITECTURE_AND_INTERVIEW.md](docs/ARCHITECTURE_AND_INTERVIEW.md) | Complete Phase 0–8 benchmark scorecard, **3 ready-to-paste resume descriptions**, and **15 deep-dive interview Q&As with debugging stories** |
+| [docs/ARCHITECTURE_AND_INTERVIEW.md](docs/ARCHITECTURE_AND_INTERVIEW.md) | Complete Phase 0–9 benchmark scorecard, **3 ready-to-paste resume descriptions**, and **15 deep-dive interview Q&As with debugging stories** |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Phase-by-phase engineering plan, verification gates, and collaboration rules |
 | [docs/PROGRESS.md](docs/PROGRESS.md) | Chronological milestone log, audit summaries, and test outputs |
