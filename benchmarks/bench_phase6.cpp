@@ -2,6 +2,7 @@
 #include "mini_infer/paged_kv_cache.h"
 #include "mini_infer/sampler.h"
 #include "mini_infer/scheduler.h"
+#include "mini_infer/thread_pool.h"
 
 #include <algorithm>
 #include <chrono>
@@ -296,7 +297,7 @@ double measure_batch_decode_ms(
 
 int main(int argc, char** argv) {
     Phase6Args args = parse_args(argc, argv);
-    omp_set_num_threads(args.threads > 0 ? args.threads : 6);
+    mini_infer::set_num_threads(args.threads > 0 ? args.threads : 6);
 
     if (!std::filesystem::exists(args.model_q8_path)) {
         std::cerr << "Model file not found: " << args.model_q8_path << "\n";
@@ -308,7 +309,7 @@ int main(int argc, char** argv) {
 
     if (args.bench_b8) {
         const int32_t th = (args.threads > 0) ? args.threads : 4;
-        omp_set_num_threads(th);
+        mini_infer::set_num_threads(th);
         const double ms_b1 = measure_batch_decode_ms(*model_q8, 1, args.ctx, args.steps, true);
         const double ms_b8 = measure_batch_decode_ms(*model_q8, 8, args.ctx, args.steps, true);
         const double tok_b1 = 1000.0 / ms_b1;
@@ -344,7 +345,7 @@ int main(int argc, char** argv) {
         std::cout << "\n[Thread Sweep] Benchmarking B=8 decode across thread counts..." << std::endl;
         double best_tok_s = -1.0;
         for (int32_t th : {4, 6, 8, 12}) {
-            omp_set_num_threads(th);
+            mini_infer::set_num_threads(th);
             const double ms = measure_batch_decode_ms(*model_q8, 8, 128, 10, true);
             const double tok_s = 8.0 * 1000.0 / ms;
             thread_sweep.emplace_back(th, tok_s);
@@ -356,7 +357,7 @@ int main(int argc, char** argv) {
             }
         }
     }
-    omp_set_num_threads(opt_threads);
+    mini_infer::set_num_threads(opt_threads);
     std::cout << "Using threads=" << opt_threads << " for Gate 2-4 benchmarks." << std::endl;
 
     // Gate 2A: Batch scaling B = {1, 2, 4, 8, 16} (Batched GEMM vs Serial GEMV loop)

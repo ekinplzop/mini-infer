@@ -215,4 +215,67 @@ Without changing `sizeof(MinfHeader)` (still strictly **64 bytes**) or breaking 
 - **Dynamic EOS & Fast Special Token Lookup**: `Tokenizer::load_bpe` populates `eos_token_ids_` dynamically from `{"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>"}` and initializes a 256-byte `special_first_byte_[]` table so scanning 256 Llama-3 special tokens runs in O(1) on ordinary bytes.
 - **Chat Template Auto-Detection** ([main.cpp](..\src\cli\main.cpp)): detects `<|start_header_id|>` + `<|eot_id|>` to emit **Llama-3 Instruct** headers (`<|begin_of_text|>` on Turn 1 only, incremental `PagedKVCache` reuse on subsequent turns), otherwise uses **Qwen2 ChatML**.
 - **Streaming `export_hf.py`**: indexes tensor shapes via `safe_open(...).get_slice(k).get_shape()` in Pass 1 and streams/quantizes one tensor at a time in Pass 2, keeping peak RAM bounded even when exporting `Qwen2.5-1.5B-Instruct` FP32 (`5.89 GB`).
-- **CMake Cross-Platform Guard**: `-Wa,-muse-unaligned-vector-move` is scoped to `$<$<BOOL:${MINGW}>:...>` so Linux GCC builds cleanly in [`.github/workflows/ci.yml`](..\.github\workflows\ci.yml) alongside Windows MSYS2 MinGW64 (`-Werror`).
+- **CMake Cross-Platform Guard**: `-Wa,-muse-unaligned-vector-move` is scoped to `$<$<BOOL:${MINGW}>:...>` so Linux GCC builds cleanly in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) alongside Windows MSYS2 MinGW64 (`-Werror`).
+
+---
+
+## 9. Single-Pass Online Softmax & F16C `FP16` KV Cache (`v2.0`, Phase 10)
+
+### Eliminating Attention `scores` Materialization
+Prior to `v2.0`, `compute_head_attention()` allocated `[seq_len]` (or `[B × n_heads × max_len]`) score arrays inside `ArenaAllocator` and performed two passes over the KV pool (Pass 1: Q·K^T + Softmax; Pass 2: weighted sum of V). In `v2.0` (`src/kv_cache/paged_kv_cache.cpp`), attention runs as a **single-pass Online Softmax** over physical blocks using a stack accumulator `acc[head_dim]` (`head_dim <= 256`, heap fallback only beyond `256`):
+- Maintain running `(m, l, acc)` initialized to `(-inf, 0.0f, 0)`.
+- For each token `(k, v)` with dot score `s = (q · k) * scale`:
+  - If `s > m`: compute `alpha = expf(m - s)`, rescale `acc *= alpha`, `l = l * alpha + 1.0f`, `m = s`, then accumulate `acc += v`.
+  - Else: compute `w = expf(s - m)`, update `l += w` and `acc += w * v`.
+- Finalize `out = acc * (1.0f / l)`.
+- **Verified Results**: Arena `scores` allocation drops to **`0` bytes**; error vs `dense_attention_reference` stays `< 1e-5` even on non-multiple-of-8 `head_dim = 38`, `head_dim = 260`, and 6× extreme dot-score jumps (Review 6 blind test).
+
+### F16C Byte-Pooled `FP16` KV Cache (`KVDType::FP16`)
+- `PagedKVCacheManager::pool_` stores `AlignedPtr<uint8_t>` parameterized by `elem_bytes = (kv_dtype == FP16 ? 2 : 4)`.
+- Writes convert 8 floats at a time via `_mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)`; reads decompress K/V inline into YMM registers via `_mm256_cvtph_ps` inside the Online Softmax loop with zero intermediate buffers.
+- **Fixed `64 MB` Pool Capacity (`Qwen2.5-0.5B`)**: `170` blocks (`17` concurrent @ `160` tok) in `FP32` → **`341` blocks (`34` concurrent, `2.00x` vs `FP32` KV, `34.0x` vs contiguous pre-alloc)** in `FP16`, with **`32/32`** Greedy parity and **`0.0141%`** PPL delta on the FP32 model.
+
+---
+
+## 10. 64-bit Chained Block-Hash APC, Knuth Algorithm R & O(1) LRU (`v2.0`, Phase 10)
+
+When `set_prefix_caching(true)` is enabled (default `false` to preserve legacy pool tests):
+- Every complete, unmodified 16-token physical block computes a **64-bit chained hash** `splitmix64(parent_hash, tokens[0..15])`, uniquely identifying its entire prefix path from token `0`.
+- When a hashed block's `ref_count` drops to `0` on `free_sequence()`, its KV bytes remain intact and it enters an intrusive, zero-heap-allocation doubly-linked list **`evictable_lru_`**.
+- Block hash lookup uses a **flat open-addressing hash table with Knuth Algorithm R backward-shift deletion** (zero tombstones, zero heap allocation, verified under 5,000-round random churn in Review 6).
+- **Exact Conservation Invariant**: `used_blocks + free_blocks + evictable_blocks == total_blocks` and `physical_utilization <= 1.0` at every step.
+- **100% Full-Block Match Boundary**: `match_or_fork_prefix()` always holds back at least **1 trailing prompt token** to execute forward and produce first-step logits (`Qwen2.5-0.5B` 4×4 multi-prefix benchmark: **`64.00%` hit rate**, **`1.54x`** TTFT speedup, `16/16` Greedy parity).
+
+---
+
+## 11. Token-Budgeted Chunked Prefill, Bug D1 Deadlock Proof & Batch Zero-Alloc (`v2.0`, Phases 10–11)
+
+- **Scheduling-Level Chunked Prefill**: `ContinuousBatchScheduler` (`max_prefill_tokens_per_step > 0`) runs active `DECODING` requests via `forward_batch_decode` first, then advances only the head `PREFILLING` request by one token-budgeted chunk via `forward_prefill_slice(..., compute_logits = is_last)` (skipping `lm_head` on intermediate chunks). On `4` active Decode + `1` `1042`-token prompt, **P99 ITL drops `3.19x`** (`5700.85 -> 1785.93 ms`) and **max ITL drops `4.28x`** (`8013.22 -> 1871.61 ms`).
+- **Per-Request Sampler Isolation**: Each `InferenceRequest` may carry its own `SamplerConfig` and deterministic `std::mt19937` RNG state plus multi-`stop_token_ids`, so mixed Greedy and Top-K/Top-P requests in the same batch never contaminate each other's sampling sequence.
+- **Eliminating Coffman Hold-and-Wait Deadlock (Review 6 Bug D1)**:
+  1. Oversized pre-admission checks subtract `pinned_blocks` held by `register_shared_prefix()` before comparing required blocks against `kv_cache.total_blocks()` (and account for shared vs unshared blocks + potential CoW tail when `can_fork_prefix`), fast-rejecting impossible requests immediately instead of looping 100k steps.
+  2. New requests from `waiting_` enter `prefilling_` **only when `prefilling_.empty()`** (at most one in-flight chunked prefill), eliminating circular Hold-and-Wait between two half-prefilled sequences when `running_` drains; a defensive rollback also handles `running_.empty() && prefilling_.size() > 1`.
+- **Steady-State Batch Zero-Heap-Allocation**: All scheduler scratch vectors (`batch_seq_ids_`, `batch_tokens_`, `batch_positions_`, etc.) are promoted to pre-reserved members with in-place compaction. Verified via global `::operator new` / `new[]` hooks: **32 steps × `B=4` = `0` heap allocations** across `FP32+FP32KV`, `Q8_0+FP16KV`, and `Q4_0+FP16KV`.
+
+---
+
+## 12. Spin `ThreadPool`, Zero-Traffic `w+128` `AVX-VNNI` & Offline `Q4_0` W4A8 (`v2.0`, Phase 11)
+
+### C++20 Zero-Alloc Hybrid Spin `ThreadPool`
+- `include/mini_infer/thread_pool.h` / `src/core/thread_pool.cpp` replaces high-frequency OpenMP fork-join barriers across 24–28 Transformer layers with a persistent worker pool using **atomic generation counters**, a **function-pointer + `void*` trampoline** (zero `std::function` heap allocations), and **re-entrant inline execution** if called from inside a worker.
+- Workers perform a short `400 × _mm_pause()` spin window for sub-microsecond inter-layer wakeup, then transition to `std::condition_variable` sleep (`seq_cst` predicate) for `0%` idle CPU usage.
+- **Startup Race Note**: Workers capture `start_gen` inside `spawn_workers_locked()` before thread launch so an immediate dispatch cannot skip generation 1.
+- **Measured Impact**: `Qwen2.5-0.5B Q8_0` `t=4` Decode jumped **`52.69 -> 68.91 tok/s` (`+30.8%`)** on identical AVX2 code!
+
+### Runtime CPUID `AVX-VNNI` with Zero Extra DRAM Traffic (`w + 128` Identity)
+- **CI Safety**: `-mavxvnni` is **never** passed globally in `CMakeLists.txt`. VNNI kernels carry `__attribute__((target("avx2,fma,avxvnni")))` and dispatch dynamically after checking `OSXSAVE + XGETBV(XCR0 & 0x6) + CPUID(7,0).EBX[5] (AVX2) + CPUID(7,1).EAX[4] (AVX-VNNI)`.
+- **Why `w + 128` Beats `x + 128`**: Shifting activations (`u_x = x + 128`) requires storing and streaming precomputed `int16_t w_group_sums` from DRAM (`+6.25%` memory traffic and 4 extra L1D prefetch streams per 4-row unroll), which hurt bandwidth-bound Decode (`33.4 vs 37.9 tok/s`). Shifting **weights in-register** instead:
+  $$\sum_{i=0}^{31} w_i x_i = \sum_{i=0}^{31} (w_i + 128) x_i - 128 \sum_{i=0}^{31} x_i$$
+  computes `u_w = vw ^ 0x80` in a single 1-cycle `vpxor` with **0 extra weight bytes**, passes `_mm256_dpbusd_epi32(zero, u_w, vx)`, and subtracts `x_group_sum[g] << 7` computed once per activation vector (~56 B hot in L1). Bit-exact vs AVX2; delivers **`+4%` to `+13%` Prefill** speedup while matching AVX2 bandwidth on Decode (`±1%` at `t=1..8`).
+
+### Offline `Q4_0` W4A8 Format (`MinfDType::Q4_0 = 5`, `7.11x` Body Compression)
+- **Backward-Compatible `.minf v2`**: `MinfHeader` remains strictly **64 bytes**. Each 32-weight group packs into **18 bytes** (`16 B` split-half nibbles `byte[j] = q[j] | (q[j+16] << 4)`, `q ∈ [0, 15]` + `2 B` FP16 scale `d = max(max/7, -min/8)`), storing 64B-aligned `packed_qs` followed by 64B-aligned `FP16` scales. Embeddings/tied `lm_head` stay `Q8_0` (`tie_word_embeddings=1`).
+- **Branchless W4A8 Dot Product**: Unpacking `lo = p & 0x0F`, `hi = (p >> 4) & 0x0F`, `_mm256_set_m128i(hi, lo)` yields natural order `0..31` non-negative `uint8 ∈ [0, 15]`, satisfying:
+  $$\sum_{i=0}^{31} (q_{w,i} - 8) q_{x,i} = \sum_{i=0}^{31} q_{w,i} q_{x,i} - 8 \sum_{i=0}^{31} q_{x,i}$$
+  With `max(15 × 127 × 2) = 3,810 < 32,767`, zero `_mm256_sign_epi8` flips and zero `int16` saturation occur on both `AVX2` (`_mm256_maddubs_epi16`) and `AVX-VNNI` (`_mm256_dpbusd_epi32`).
+- **Measured `Q4_0` Results (`t=4` P-cores)**: `0.5B` shrinks to **`338.28 MB`** (**`89.85 tok/s`**, `1.32x` vs `Q8_0`); `1.5B` shrinks to **`953.78 MB`** (**`34.07 tok/s`**, **`1.51x`** vs `Q8_0`, `+8.88%` PPL diff vs `+19.18%` for signed `max/-8.0`).

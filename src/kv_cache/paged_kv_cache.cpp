@@ -1,5 +1,6 @@
 #include "mini_infer/paged_kv_cache.h"
 #include "mini_infer/kernels.h"
+#include "mini_infer/thread_pool.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1001,19 +1002,25 @@ void PagedKVCacheManager::paged_attention_batch_decode(
     }
 
     const int32_t total_bh = B * n_heads;
-#pragma omp parallel for schedule(guided) if (total_bh >= 4)
-    for (int32_t bh = 0; bh < total_bh; ++bh) {
-        const int32_t b = bh / n_heads;
-        const int32_t h = bh % n_heads;
-        const SequenceKVTable* tbl = tables[b];
-        const int32_t len = tbl->seq_len;
-        float* oh = Out + static_cast<std::size_t>(b) * q_dim + static_cast<std::size_t>(h) * head_dim_;
-        if (len <= 0) {
-            std::memset(oh, 0, static_cast<std::size_t>(head_dim_) * sizeof(float));
-            continue;
+    auto run_bh = [&](int32_t begin_bh, int32_t end_bh, int32_t) {
+        for (int32_t bh = begin_bh; bh < end_bh; ++bh) {
+            const int32_t b = bh / n_heads;
+            const int32_t h = bh % n_heads;
+            const SequenceKVTable* tbl = tables[b];
+            const int32_t len = tbl->seq_len;
+            float* oh = Out + static_cast<std::size_t>(b) * q_dim + static_cast<std::size_t>(h) * head_dim_;
+            if (len <= 0) {
+                std::memset(oh, 0, static_cast<std::size_t>(head_dim_) * sizeof(float));
+                continue;
+            }
+            const float* qh = Q + static_cast<std::size_t>(b) * q_dim + static_cast<std::size_t>(h) * head_dim_;
+            compute_head_attention(*tbl, layer, h, len, qh, oh, use_avx2);
         }
-        const float* qh = Q + static_cast<std::size_t>(b) * q_dim + static_cast<std::size_t>(h) * head_dim_;
-        compute_head_attention(*tbl, layer, h, len, qh, oh, use_avx2);
+    };
+    if (total_bh >= 4) {
+        ThreadPool::global().parallel_for_1d(0, total_bh, 1, run_bh);
+    } else {
+        run_bh(0, total_bh, 0);
     }
 }
 

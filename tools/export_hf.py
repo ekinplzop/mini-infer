@@ -32,9 +32,11 @@ FLAG_LLAMA3_TOKENIZER = 1 << 3
 DTYPE_FP32 = 0
 DTYPE_Q8_0 = 3
 DTYPE_U8 = 4
+DTYPE_Q4_0 = 5
 
 QUANT_NONE_FP32 = 0
 QUANT_Q8_0 = 1
+QUANT_Q4_0 = 2
 
 
 def align_up_64(n: int) -> int:
@@ -95,12 +97,45 @@ def quantize_matrix_q8_0(arr, np) -> bytes:
     return qs_bytes + (b"\x00" * pad_len) + scales_bytes
 
 
+def quantize_matrix_q4_0(arr, np) -> bytes:
+    """Group-wise Q4_0 (group_size=32, 18 bytes/group = 7.11x reduction vs FP32).
+    Split-half nibble packing: byte[j] = q[j] | (q[j+16] << 4), q in [0, 15], FP16 scale.
+    """
+    assert arr.ndim == 2
+    out_dim, in_dim = arr.shape
+    padded_in = ((in_dim + 31) // 32) * 32
+    groups = padded_in // 32
+    if padded_in != in_dim:
+        arr_pad = np.zeros((out_dim, padded_in), dtype=np.float32)
+        arr_pad[:, :in_dim] = arr
+    else:
+        arr_pad = np.ascontiguousarray(arr, dtype=np.float32)
+
+    reshaped = arr_pad.reshape(out_dim, groups, 32)
+    max_val = np.max(reshaped, axis=2)
+    min_val = np.min(reshaped, axis=2)
+    scale_f32 = np.maximum(np.maximum(max_val / 7.0, -min_val / 8.0), 0.0).astype(np.float32)
+    scales_f16 = scale_f32.astype(np.float16)
+    d = scales_f16.astype(np.float32)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        inv_d = np.where(d > 0.0, 1.0 / d, 0.0).astype(np.float32)
+
+    q = np.clip(np.rint(reshaped * inv_d[:, :, None]) + 8.0, 0, 15).astype(np.uint8)
+    packed = (q[:, :, :16] | (q[:, :, 16:] << 4)).reshape(out_dim, groups * 16)
+
+    qs_bytes = np.ascontiguousarray(packed).tobytes()
+    scales_bytes = np.ascontiguousarray(scales_f16).tobytes()
+    pad_len = align_up_64(len(qs_bytes)) - len(qs_bytes)
+    return qs_bytes + (b"\x00" * pad_len) + scales_bytes
+
+
 def export_hf_model(
     hf_dir: Path,
     out_path: Path,
     quant: str = "fp32",
     manifest_path: Path | None = None,
     max_seq_len_override: int = 0,
+    q4_embed: str = "q8_0",
 ):
     try:
         import numpy as np
@@ -152,6 +187,7 @@ def export_hf_model(
                 tensor_index[key] = (shard, shape)
 
     use_q8 = (quant == "q8_0")
+    use_q4 = (quant == "q4_0")
     # Plan ordered export specs: ("tensor", name, is_weight) | ("bytes", name, dtype, shape, raw)
     plan: list[tuple] = []
     has_qkv_bias = False
@@ -265,7 +301,15 @@ def export_hf_model(
                     _, name, is_weight = item
                     t_keep, arr = load_tensor_fp32(name)
                     shape = tuple(int(d) for d in arr.shape)
-                    if is_weight and use_q8:
+                    if is_weight and use_q4:
+                        is_embed_or_head = name in ("model.embed_tokens.weight", "lm_head.weight")
+                        if is_embed_or_head and q4_embed == "q8_0":
+                            dtype = DTYPE_Q8_0
+                            raw = quantize_matrix_q8_0(arr, np)
+                        else:
+                            dtype = DTYPE_Q4_0
+                            raw = quantize_matrix_q4_0(arr, np)
+                    elif is_weight and use_q8:
                         dtype = DTYPE_Q8_0
                         raw = quantize_matrix_q8_0(arr, np)
                     else:
@@ -317,7 +361,7 @@ def export_hf_model(
             if end_pad:
                 f.write(b"\x00" * end_pad)
 
-            quant_mode = QUANT_Q8_0 if use_q8 else QUANT_NONE_FP32
+            quant_mode = QUANT_Q4_0 if use_q4 else (QUANT_Q8_0 if use_q8 else QUANT_NONE_FP32)
             header = struct.pack(
                 "<IIiiiiiiiffIIIII",
                 MAGIC,
@@ -377,11 +421,12 @@ def main():
     parser = argparse.ArgumentParser(description="Export HF Llama/Qwen2/Llama-3 model to .minf v2 (streaming)")
     parser.add_argument("--hf-dir", required=True, type=Path, help="HuggingFace model directory")
     parser.add_argument("--out", required=True, type=Path, help="Output .minf file path")
-    parser.add_argument("--quant", choices=["fp32", "q8_0"], default="fp32", help="Weight quantization mode")
+    parser.add_argument("--quant", choices=["fp32", "q8_0", "q4_0"], default="fp32", help="Weight quantization mode")
+    parser.add_argument("--q4-embed", choices=["q8_0", "q4_0"], default="q8_0", help="Embedding/lm_head dtype when --quant q4_0")
     parser.add_argument("--max-seq-len", type=int, default=0, help="Override runtime max_seq_len (0=min(cfg, 32768))")
     parser.add_argument("--manifest", type=Path, default=None, help="Optional JSON manifest for checksum verification")
     args = parser.parse_args()
-    export_hf_model(args.hf_dir, args.out, args.quant, args.manifest, args.max_seq_len)
+    export_hf_model(args.hf_dir, args.out, args.quant, args.manifest, args.max_seq_len, args.q4_embed)
 
 
 if __name__ == "__main__":

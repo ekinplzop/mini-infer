@@ -41,6 +41,16 @@ struct LayerWeightsQ8 {
     QuantizedMatrixQ8 w_down;
 };
 
+struct LayerWeightsQ4 {
+    QuantizedMatrixQ4 wq;
+    QuantizedMatrixQ4 wk;
+    QuantizedMatrixQ4 wv;
+    QuantizedMatrixQ4 wo;
+    QuantizedMatrixQ4 w_gate;
+    QuantizedMatrixQ4 w_up;
+    QuantizedMatrixQ4 w_down;
+};
+
 struct TensorInspectInfo {
     std::string          name;
     MinfDType            dtype = MinfDType::FP32;
@@ -85,8 +95,11 @@ public:
     void set_backend(BackendType backend);
     BackendType backend() const noexcept { return backend_; }
     bool has_int8_weights() const noexcept { return has_q8_; }
+    bool has_q4_weights() const noexcept { return has_q4_; }
     bool is_q8_only() const noexcept { return q8_only_; }
+    bool is_q4_only() const noexcept { return q4_only_; }
     void build_int8_weights();
+    void build_q4_weights();
 
     const ModelConfig& config() const noexcept { return cfg_; }
     const Tokenizer& tokenizer() const noexcept { return tokenizer_; }
@@ -154,6 +167,7 @@ public:
 
     std::size_t weight_fp32_bytes() const noexcept;
     std::size_t weight_int8_bytes() const noexcept;
+    std::size_t weight_q4_bytes() const noexcept;
     std::size_t arena_peak_bytes() const noexcept { return arena_.peak_bytes(); }
     std::size_t arena_capacity_bytes() const noexcept { return arena_.capacity_bytes(); }
 
@@ -177,9 +191,11 @@ private:
         bool append_dump);
 
     void linear_vec(float* y, const float* w_fp32, const QuantizedMatrixQ8* w_q8,
-                    const float* x, int32_t out_dim, int32_t in_dim);
+                    const float* x, int32_t out_dim, int32_t in_dim,
+                    const QuantizedMatrixQ4* w_q4 = nullptr);
     void linear_mat(float* C, const float* A, const float* w_fp32, const QuantizedMatrixQ8* w_q8,
-                    int32_t M, int32_t N, int32_t K);
+                    int32_t M, int32_t N, int32_t K,
+                    const QuantizedMatrixQ4* w_q4 = nullptr);
 
     ModelConfig cfg_;
     RopeScalingConfig rope_scaling_{};
@@ -187,6 +203,10 @@ private:
     bool tie_embeddings_ = false;
     bool has_q8_         = false;
     bool q8_only_        = false;
+    bool has_q4_         = false;
+    bool q4_only_        = false;
+    bool embed_is_q4_    = false;
+    bool lm_head_is_q4_  = false;
 
     MMapFile mmap_file_;
     AlignedPtr<float> owned_fp32_weights_;
@@ -200,6 +220,10 @@ private:
     QuantizedMatrixQ8 embed_tokens_q8_;
     std::vector<LayerWeightsQ8> layers_q8_;
     QuantizedMatrixQ8 lm_head_q8_;
+
+    QuantizedMatrixQ4 embed_tokens_q4_;
+    std::vector<LayerWeightsQ4> layers_q4_;
+    QuantizedMatrixQ4 lm_head_q4_;
 
     std::vector<float> rope_cos_;
     std::vector<float> rope_sin_;

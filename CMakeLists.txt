@@ -16,6 +16,7 @@ find_package(OpenMP REQUIRED)
 add_library(mini_infer_core STATIC
     src/core/memory.cpp
     src/core/mmap_file.cpp
+    src/core/thread_pool.cpp
     src/ops/naive_kernels.cpp
     src/ops/avx2_kernels.cpp
     src/ops/quant_kernels.cpp
@@ -59,3 +60,6 @@ target_link_libraries(mini_infer_phase6 PRIVATE mini_infer_core)
 
 add_executable(mini_infer_phase10 benchmarks/bench_phase10.cpp)
 target_link_libraries(mini_infer_phase10 PRIVATE mini_infer_core)
+
+add_executable(mini_infer_phase11 benchmarks/bench_phase11.cpp)
+target_link_libraries(mini_infer_phase11 PRIVATE mini_infer_core)

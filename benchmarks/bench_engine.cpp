@@ -2,6 +2,7 @@
 #include "mini_infer/llama_model.h"
 #include "mini_infer/paged_kv_cache.h"
 #include "mini_infer/sampler.h"
+#include "mini_infer/thread_pool.h"
 
 #include <algorithm>
 #include <chrono>
@@ -87,13 +88,13 @@ KernelColdRow bench_cold_cache_gemv(int32_t threads) {
     ArenaAllocator scratch(1024 * 1024);
 
     // Warmup once
-    omp_set_num_threads(threads);
+    mini_infer::set_num_threads(threads);
     gemv_fp32_avx2(y.get(), fp32_pool[0].get(), x.get(), kOut, kIn);
     scratch.reset();
     gemv_q8_0_avx2(y.get(), q8_pool[0], x.get(), &scratch);
 
     // Measure Naive scalar on 4 rotations
-    omp_set_num_threads(1);
+    mini_infer::set_num_threads(1);
     const auto tn0 = std::chrono::steady_clock::now();
     for (int32_t p = 0; p < 4; ++p) {
         gemv_fp32_naive(y.get(), fp32_pool[p].get(), x.get(), kOut, kIn);
@@ -102,7 +103,7 @@ KernelColdRow bench_cold_cache_gemv(int32_t threads) {
     const double naive_ms = std::chrono::duration<double, std::milli>(tn1 - tn0).count() / 4.0;
 
     // Measure AVX2 FP32 cold-cache rotating over all 24 matrices (384 MB)
-    omp_set_num_threads(threads);
+    mini_infer::set_num_threads(threads);
     const auto ta0 = std::chrono::steady_clock::now();
     for (int32_t p = 0; p < kPool; ++p) {
         gemv_fp32_avx2(y.get(), fp32_pool[p].get(), x.get(), kOut, kIn);
@@ -145,7 +146,7 @@ EndToEndRow bench_model_once(
     int32_t prompt_len,
     int32_t gen_len,
     int32_t runs = 2) {
-    omp_set_num_threads(threads);
+    mini_infer::set_num_threads(threads);
     model.set_backend(bt);
 
     const auto& cfg = model.config();

@@ -306,24 +306,68 @@ void ContinuousBatchScheduler::step(LlamaModel& model, PagedKVCacheManager& kv_c
         ? max_prefill_tokens_per_step_
         : std::numeric_limits<int32_t>::max();
 
+    // If running_ is empty and multiple prefilling_ requests somehow hold blocks without progress,
+    // break Hold-and-Wait by rolling back the tail prefilling request to waiting_.
+    if (running_.empty() && prefilling_.size() > 1 && !kv_cache.can_allocate_blocks(1)) {
+        InferenceRequest victim = std::move(prefilling_.back());
+        prefilling_.pop_back();
+        kv_cache.free_sequence(victim.req_id);
+        victim.prefill_pos = 0;
+        victim.preemptions += 1;
+        total_preemptions_ += 1;
+        waiting_.push_front(std::move(victim));
+    }
+
     // Continue any in-flight chunked prefill request first (FCFS)
     while (!prefilling_.empty() && prefill_budget > 0) {
         if (!advance_prefilling_front(model, kv_cache, sampler, vocab_size, prefill_budget)) {
+            if (running_.empty() && prefilling_.size() > 1) {
+                InferenceRequest victim = std::move(prefilling_.back());
+                prefilling_.pop_back();
+                kv_cache.free_sequence(victim.req_id);
+                victim.prefill_pos = 0;
+                victim.preemptions += 1;
+                total_preemptions_ += 1;
+                waiting_.push_front(std::move(victim));
+                continue;
+            }
             break;
         }
     }
 
-    // Admit new waiting requests within concurrency & prefill token budget
-    while (static_cast<int32_t>(running_.size() + prefilling_.size()) < max_num_seqs_ &&
+    // Admit new waiting requests only when prefilling_ is empty to eliminate Hold-and-Wait deadlocks
+    // across multiple partially prefilled sequences under tight KV budgets.
+    while (prefilling_.empty() &&
+           static_cast<int32_t>(running_.size() + prefilling_.size()) < max_num_seqs_ &&
            prefill_budget > 0 && !waiting_.empty()) {
         InferenceRequest& front = waiting_.front();
         const int32_t total_len =
             static_cast<int32_t>(front.prompt_tokens.size() + front.generated_tokens.size());
         const int32_t total_blocks_needed = (total_len + blk_sz - 1) / blk_sz;
 
-        // Fast-reject invalid or oversized requests that can never fit even on an empty cache
+        const bool prefix_active = has_shared_prefix_ && kv_cache.has_sequence(prefix_seq_id_);
+        const int32_t pinned_blocks = prefix_active
+            ? static_cast<int32_t>(kv_cache.get_table(prefix_seq_id_).block_ids.size())
+            : 0;
+        const int32_t usable_pool_blocks = std::max<int32_t>(0, kv_cache.total_blocks() - pinned_blocks);
+
+        const int32_t shared_len = static_cast<int32_t>(shared_prefix_tokens_.size());
+        bool can_fork_prefix = false;
+        if (prefix_active &&
+            shared_len > 0 && total_len > shared_len &&
+            static_cast<int32_t>(front.prompt_tokens.size()) >= shared_len &&
+            std::equal(shared_prefix_tokens_.begin(), shared_prefix_tokens_.end(), front.prompt_tokens.begin())) {
+            can_fork_prefix = true;
+        }
+
+        const int32_t req_max_new_blocks = can_fork_prefix
+            ? (std::max<int32_t>(0, total_blocks_needed - (shared_len / blk_sz)) +
+               ((shared_len % blk_sz != 0) ? 1 : 0))
+            : total_blocks_needed;
+
+        // Fast-reject invalid or oversized requests accounting for pinned shared-prefix blocks
         if (total_len <= 0 || total_len >= model.config().max_seq_len ||
-            total_blocks_needed > kv_cache.total_blocks()) {
+            req_max_new_blocks > usable_pool_blocks) {
             InferenceRequest bad = std::move(front);
             waiting_.pop_front();
             bad.finished = true;
@@ -331,15 +375,6 @@ void ContinuousBatchScheduler::step(LlamaModel& model, PagedKVCacheManager& kv_c
             bad.finish_step = current_step_;
             finished_.push_back(std::move(bad));
             continue;
-        }
-
-        const int32_t shared_len = static_cast<int32_t>(shared_prefix_tokens_.size());
-        bool can_fork_prefix = false;
-        if (has_shared_prefix_ && kv_cache.has_sequence(prefix_seq_id_) &&
-            shared_len > 0 && total_len > shared_len &&
-            static_cast<int32_t>(front.prompt_tokens.size()) >= shared_len &&
-            std::equal(shared_prefix_tokens_.begin(), shared_prefix_tokens_.end(), front.prompt_tokens.begin())) {
-            can_fork_prefix = true;
         }
 
         int32_t admission_blocks_needed = 0;
@@ -413,6 +448,10 @@ void ContinuousBatchScheduler::step(LlamaModel& model, PagedKVCacheManager& kv_c
 
         prefilling_.push_back(std::move(req));
         advance_prefilling_front(model, kv_cache, sampler, vocab_size, prefill_budget);
+        if (!prefilling_.empty()) {
+            // Stop admitting further requests until this chunked prefill finishes
+            break;
+        }
     }
 
     current_step_ += 1;

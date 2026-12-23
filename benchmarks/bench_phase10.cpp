@@ -3,6 +3,7 @@
 #include "mini_infer/paged_kv_cache.h"
 #include "mini_infer/sampler.h"
 #include "mini_infer/scheduler.h"
+#include "mini_infer/thread_pool.h"
 
 #include <algorithm>
 #include <chrono>
@@ -161,7 +162,7 @@ done:
 int main(int argc, char** argv) {
     const Args args = parse_args(argc, argv);
     if (args.threads > 0) {
-        omp_set_num_threads(args.threads);
+        mini_infer::set_num_threads(args.threads);
     }
 
     std::cout << "[phase10] Model: " << args.model_path << " | threads=" << args.threads << "\n";

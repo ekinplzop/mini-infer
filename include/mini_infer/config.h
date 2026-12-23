@@ -9,6 +9,7 @@ enum class BackendType : uint8_t {
     NAIVE_FP32 = 0,
     AVX2_FP32  = 1,
     AVX2_INT8  = 2,
+    AVX2_Q4    = 3,
 };
 
 inline const char* backend_name(BackendType b) {
@@ -16,6 +17,7 @@ inline const char* backend_name(BackendType b) {
         case BackendType::NAIVE_FP32: return "NAIVE_FP32";
         case BackendType::AVX2_FP32:  return "AVX2_FP32";
         case BackendType::AVX2_INT8:  return "AVX2_INT8";
+        case BackendType::AVX2_Q4:    return "AVX2_Q4";
     }
     return "UNKNOWN";
 }
@@ -23,6 +25,7 @@ inline const char* backend_name(BackendType b) {
 enum class QuantType : uint32_t {
     NONE_FP32 = 0,
     Q8_0      = 1,
+    Q4_0      = 2,
 };
 
 enum class KVDType : uint8_t {

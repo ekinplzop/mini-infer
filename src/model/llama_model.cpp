@@ -92,7 +92,7 @@ void LlamaModel::init_arena(int32_t max_batch_tokens) {
     const std::size_t bytes =
         (max_m * (5 * dim + 2 * kv_dim + 2 * hidden) + score_floats + 8192) * sizeof(float)
         + max_m * q8_pad * sizeof(int8_t)
-        + max_m * (q8_pad / kQ8GroupSize + 16) * sizeof(float)
+        + max_m * (q8_pad / kQ8GroupSize + 16) * (sizeof(float) + sizeof(int16_t))
         + 64 * 1024;
     arena_ = ArenaAllocator(bytes);
 }
@@ -367,6 +367,31 @@ std::unique_ptr<LlamaModel> LlamaModel::load_from_minf(
             return qm;
         };
 
+        auto get_q4_view = [&](const std::string& name, int32_t expected_out, int32_t expected_in) -> QuantizedMatrixQ4 {
+            auto it = dir.find(name);
+            if (it == dir.end()) {
+                throw std::runtime_error("Missing required Q4_0 tensor in .minf v2: " + name);
+            }
+            const MinfTensorEntry* e = it->second;
+            if (e->dtype != static_cast<uint32_t>(MinfDType::Q4_0)) {
+                throw std::runtime_error("Expected Q4_0 tensor for " + name);
+            }
+            QuantizedMatrixQ4 qm;
+            qm.out_dim = expected_out;
+            qm.in_dim = expected_in;
+            qm.padded_in_dim = ((expected_in + kQ4GroupSize - 1) / kQ4GroupSize) * kQ4GroupSize;
+            qm.groups_per_row = qm.padded_in_dim / kQ4GroupSize;
+            const std::size_t qs_bytes = static_cast<std::size_t>(expected_out) * qm.row_qs_bytes();
+            const std::size_t scales_off = align_up_64(qs_bytes);
+            const std::size_t scales_bytes = static_cast<std::size_t>(expected_out) * qm.groups_per_row * sizeof(uint16_t);
+            if (e->nbytes != scales_off + scales_bytes) {
+                throw std::runtime_error("Unexpected Q4_0 byte size for tensor " + name);
+            }
+            qm.qs_view = base + e->offset;
+            qm.scales_view = reinterpret_cast<const uint16_t*>(base + e->offset + scales_off);
+            return qm;
+        };
+
         const std::size_t dim = static_cast<std::size_t>(cfg.dim);
         const std::size_t kv_dim = static_cast<std::size_t>(cfg.kv_dim());
         const std::size_t hidden = static_cast<std::size_t>(cfg.hidden_dim);
@@ -374,9 +399,79 @@ std::unique_ptr<LlamaModel> LlamaModel::load_from_minf(
 
         model->tie_embeddings_ = (hdr.tie_word_embeddings != 0);
         const bool is_q8_file = (hdr.quant_mode == static_cast<uint32_t>(QuantType::Q8_0));
+        const bool is_q4_file = (hdr.quant_mode == static_cast<uint32_t>(QuantType::Q4_0));
         model->total_fp32_floats_ = compute_total_fp32_floats(cfg, model->tie_embeddings_);
 
-        if (is_q8_file) {
+        if (is_q4_file) {
+            model->q4_only_ = true;
+            model->has_q4_ = true;
+            model->backend_ = BackendType::AVX2_Q4;
+
+            auto emb_it = dir.find("model.embed_tokens.weight");
+            if (emb_it == dir.end()) {
+                throw std::runtime_error("Missing model.embed_tokens.weight in Q4_0 .minf v2");
+            }
+            if (emb_it->second->dtype == static_cast<uint32_t>(MinfDType::Q4_0)) {
+                model->embed_is_q4_ = true;
+                model->embed_tokens_q4_ = get_q4_view("model.embed_tokens.weight", cfg.vocab_size, cfg.dim);
+            } else {
+                model->embed_is_q4_ = false;
+                model->embed_tokens_q8_ = get_q8_view("model.embed_tokens.weight", cfg.vocab_size, cfg.dim);
+            }
+
+            model->layers_fp32_.resize(cfg.n_layers);
+            model->layers_q4_.resize(cfg.n_layers);
+            for (int32_t l = 0; l < cfg.n_layers; ++l) {
+                const std::string p = "model.layers." + std::to_string(l);
+                auto& lw = model->layers_fp32_[l];
+                auto& q4 = model->layers_q4_[l];
+                lw.attn_norm = get_fp32(p + ".input_layernorm.weight", dim);
+                lw.bq        = get_fp32(p + ".self_attn.q_proj.bias", dim, false);
+                lw.bk        = get_fp32(p + ".self_attn.k_proj.bias", kv_dim, false);
+                lw.bv        = get_fp32(p + ".self_attn.v_proj.bias", kv_dim, false);
+                lw.ffn_norm  = get_fp32(p + ".post_attention_layernorm.weight", dim);
+
+                q4.wq     = get_q4_view(p + ".self_attn.q_proj.weight", cfg.dim, cfg.dim);
+                q4.wk     = get_q4_view(p + ".self_attn.k_proj.weight", cfg.kv_dim(), cfg.dim);
+                q4.wv     = get_q4_view(p + ".self_attn.v_proj.weight", cfg.kv_dim(), cfg.dim);
+                q4.wo     = get_q4_view(p + ".self_attn.o_proj.weight", cfg.dim, cfg.dim);
+                q4.w_gate = get_q4_view(p + ".mlp.gate_proj.weight", cfg.hidden_dim, cfg.dim);
+                q4.w_up   = get_q4_view(p + ".mlp.up_proj.weight", cfg.hidden_dim, cfg.dim);
+                q4.w_down = get_q4_view(p + ".mlp.down_proj.weight", cfg.dim, cfg.hidden_dim);
+            }
+
+            model->final_norm_ = get_fp32("model.norm.weight", dim);
+            if (model->tie_embeddings_) {
+                model->lm_head_is_q4_ = model->embed_is_q4_;
+                if (model->embed_is_q4_) {
+                    model->lm_head_q4_.out_dim        = model->embed_tokens_q4_.out_dim;
+                    model->lm_head_q4_.in_dim         = model->embed_tokens_q4_.in_dim;
+                    model->lm_head_q4_.padded_in_dim  = model->embed_tokens_q4_.padded_in_dim;
+                    model->lm_head_q4_.groups_per_row = model->embed_tokens_q4_.groups_per_row;
+                    model->lm_head_q4_.qs_view        = model->embed_tokens_q4_.qs_view;
+                    model->lm_head_q4_.scales_view    = model->embed_tokens_q4_.scales_view;
+                } else {
+                    model->lm_head_q8_.out_dim        = model->embed_tokens_q8_.out_dim;
+                    model->lm_head_q8_.in_dim         = model->embed_tokens_q8_.in_dim;
+                    model->lm_head_q8_.padded_in_dim  = model->embed_tokens_q8_.padded_in_dim;
+                    model->lm_head_q8_.groups_per_row = model->embed_tokens_q8_.groups_per_row;
+                    model->lm_head_q8_.qs_view        = model->embed_tokens_q8_.qs_view;
+                    model->lm_head_q8_.scales_view    = model->embed_tokens_q8_.scales_view;
+                }
+            } else {
+                auto lh_it = dir.find("lm_head.weight");
+                if (lh_it == dir.end()) {
+                    throw std::runtime_error("Missing lm_head.weight in Q4_0 .minf v2");
+                }
+                if (lh_it->second->dtype == static_cast<uint32_t>(MinfDType::Q4_0)) {
+                    model->lm_head_is_q4_ = true;
+                    model->lm_head_q4_ = get_q4_view("lm_head.weight", cfg.vocab_size, cfg.dim);
+                } else {
+                    model->lm_head_is_q4_ = false;
+                    model->lm_head_q8_ = get_q8_view("lm_head.weight", cfg.vocab_size, cfg.dim);
+                }
+            }
+        } else if (is_q8_file) {
             model->q8_only_ = true;
             model->has_q8_ = true;
             model->backend_ = BackendType::AVX2_INT8;
@@ -581,8 +676,11 @@ std::unique_ptr<LlamaModel> LlamaModel::load_from_minf(
         }
     }
 
-    if (build_int8 || backend == BackendType::AVX2_INT8) {
+    if (!model->q4_only_ && (build_int8 || backend == BackendType::AVX2_INT8)) {
         model->build_int8_weights();
+    }
+    if (backend == BackendType::AVX2_Q4 && !model->has_q4_) {
+        model->build_q4_weights();
     }
     return model;
 }
@@ -614,6 +712,9 @@ std::unique_ptr<LlamaModel> LlamaModel::create_synthetic(
     if (build_int8 || backend == BackendType::AVX2_INT8) {
         model->build_int8_weights();
     }
+    if (backend == BackendType::AVX2_Q4) {
+        model->build_q4_weights();
+    }
     return model;
 }
 
@@ -641,12 +742,43 @@ void LlamaModel::build_int8_weights() {
     has_q8_ = true;
 }
 
+void LlamaModel::build_q4_weights() {
+    if (has_q4_) {
+        return;
+    }
+    const int32_t dim = cfg_.dim;
+    const int32_t kv_dim = cfg_.kv_dim();
+    const int32_t hidden = cfg_.hidden_dim;
+
+    layers_q4_.resize(cfg_.n_layers);
+    for (int32_t l = 0; l < cfg_.n_layers; ++l) {
+        const auto& fp = layers_fp32_[l];
+        auto& q4 = layers_q4_[l];
+        q4.wq     = quantize_fp32_to_q4_0(fp.wq,     dim,    dim);
+        q4.wk     = quantize_fp32_to_q4_0(fp.wk,     kv_dim, dim);
+        q4.wv     = quantize_fp32_to_q4_0(fp.wv,     kv_dim, dim);
+        q4.wo     = quantize_fp32_to_q4_0(fp.wo,     dim,    dim);
+        q4.w_gate = quantize_fp32_to_q4_0(fp.w_gate, hidden, dim);
+        q4.w_up   = quantize_fp32_to_q4_0(fp.w_up,   hidden, dim);
+        q4.w_down = quantize_fp32_to_q4_0(fp.w_down, dim,    hidden);
+    }
+    lm_head_q4_ = quantize_fp32_to_q4_0(lm_head_, cfg_.vocab_size, dim);
+    lm_head_is_q4_ = true;
+    has_q4_ = true;
+}
+
 void LlamaModel::set_backend(BackendType backend) {
     if (q8_only_ && backend != BackendType::AVX2_INT8) {
         throw std::runtime_error("Model loaded from Q8_0 .minf file only supports AVX2_INT8 backend");
     }
+    if (q4_only_ && backend != BackendType::AVX2_Q4) {
+        throw std::runtime_error("Model loaded from Q4_0 .minf file only supports AVX2_Q4 backend");
+    }
     if (backend == BackendType::AVX2_INT8 && !has_q8_) {
         build_int8_weights();
+    }
+    if (backend == BackendType::AVX2_Q4 && !has_q4_) {
+        build_q4_weights();
     }
     backend_ = backend;
 }
@@ -657,7 +789,8 @@ void LlamaModel::linear_vec(
     const QuantizedMatrixQ8* w_q8,
     const float* x,
     int32_t out_dim,
-    int32_t in_dim) {
+    int32_t in_dim,
+    const QuantizedMatrixQ4* w_q4) {
     switch (backend_) {
         case BackendType::NAIVE_FP32:
             gemv_fp32_naive(y, w_fp32, x, out_dim, in_dim);
@@ -667,6 +800,9 @@ void LlamaModel::linear_vec(
             break;
         case BackendType::AVX2_INT8:
             gemv_q8_0_avx2(y, *w_q8, x, &arena_);
+            break;
+        case BackendType::AVX2_Q4:
+            gemv_q4_0_avx2(y, *w_q4, x, &arena_);
             break;
     }
 }
@@ -678,7 +814,8 @@ void LlamaModel::linear_mat(
     const QuantizedMatrixQ8* w_q8,
     int32_t M,
     int32_t N,
-    int32_t K) {
+    int32_t K,
+    const QuantizedMatrixQ4* w_q4) {
     switch (backend_) {
         case BackendType::NAIVE_FP32:
             gemm_fp32_naive(C, A, w_fp32, M, N, K);
@@ -688,6 +825,9 @@ void LlamaModel::linear_mat(
             break;
         case BackendType::AVX2_INT8:
             gemm_q8_0_avx2(C, A, *w_q8, M, &arena_);
+            break;
+        case BackendType::AVX2_Q4:
+            gemm_q4_0_avx2(C, A, *w_q4, M, &arena_);
             break;
     }
 }
@@ -729,6 +869,8 @@ bool LlamaModel::forward_token(
     if (token_embedding_) {
         std::memcpy(x, token_embedding_ + static_cast<std::size_t>(token) * dim,
                     static_cast<std::size_t>(dim) * sizeof(float));
+    } else if (embed_is_q4_) {
+        dequantize_row_q4_0(x, embed_tokens_q4_, token);
     } else {
         dequantize_row_q8_0(x, embed_tokens_q8_, token);
     }
@@ -736,6 +878,7 @@ bool LlamaModel::forward_token(
     for (int32_t l = 0; l < cfg_.n_layers; ++l) {
         const auto& fp = layers_fp32_[l];
         const auto* q8 = has_q8_ ? &layers_q8_[l] : nullptr;
+        const auto* q4 = has_q4_ ? &layers_q4_[l] : nullptr;
 
         if (use_avx2) {
             rmsnorm_avx2(xb, x, fp.attn_norm, dim, cfg_.rms_norm_eps);
@@ -743,7 +886,9 @@ bool LlamaModel::forward_token(
             rmsnorm_naive(xb, x, fp.attn_norm, dim, cfg_.rms_norm_eps);
         }
 
-        if (backend_ == BackendType::AVX2_INT8) {
+        if (backend_ == BackendType::AVX2_Q4) {
+            gemv_q4_0_qkv_avx2(q, k, v, q4->wq, q4->wk, q4->wv, fp.bq, fp.bk, fp.bv, xb, &arena_);
+        } else if (backend_ == BackendType::AVX2_INT8) {
             gemv_q8_0_qkv_avx2(q, k, v, q8->wq, q8->wk, q8->wv, fp.bq, fp.bk, fp.bv, xb, &arena_);
         } else if (backend_ == BackendType::AVX2_FP32) {
             gemv_fp32_qkv_avx2(q, k, v, fp.wq, fp.wk, fp.wv, fp.bq, fp.bk, fp.bv, xb, dim, kv_dim);
@@ -761,7 +906,7 @@ bool LlamaModel::forward_token(
         kv_cache.write_kv(l, phys_blk, offset, k, v);
         kv_cache.paged_attention_decode(seq_id, l, q, attn_out, use_avx2, &arena_);
 
-        linear_vec(xb, fp.wo, q8 ? &q8->wo : nullptr, attn_out, dim, dim);
+        linear_vec(xb, fp.wo, q8 ? &q8->wo : nullptr, attn_out, dim, dim, q4 ? &q4->wo : nullptr);
         vec_add_inplace(x, xb, dim);
 
         if (use_avx2) {
@@ -770,7 +915,9 @@ bool LlamaModel::forward_token(
             rmsnorm_naive(xb, x, fp.ffn_norm, dim, cfg_.rms_norm_eps);
         }
 
-        if (backend_ == BackendType::AVX2_INT8) {
+        if (backend_ == BackendType::AVX2_Q4) {
+            gemv_q4_0_gate_up_swiglu_avx2(hb, q4->w_gate, q4->w_up, xb, &arena_);
+        } else if (backend_ == BackendType::AVX2_INT8) {
             gemv_q8_0_gate_up_swiglu_avx2(hb, q8->w_gate, q8->w_up, xb, &arena_);
         } else if (backend_ == BackendType::AVX2_FP32) {
             gemv_fp32_gate_up_swiglu_avx2(hb, fp.w_gate, fp.w_up, xb, hidden, dim);
@@ -780,7 +927,7 @@ bool LlamaModel::forward_token(
             swiglu_naive(hb, hb, hb2, hidden);
         }
 
-        linear_vec(xb, fp.w_down, q8 ? &q8->w_down : nullptr, hb, dim, hidden);
+        linear_vec(xb, fp.w_down, q8 ? &q8->w_down : nullptr, hb, dim, hidden, q4 ? &q4->w_down : nullptr);
         vec_add_inplace(x, xb, dim);
     }
 
@@ -790,7 +937,12 @@ bool LlamaModel::forward_token(
         rmsnorm_naive(xb, x, final_norm_, dim, cfg_.rms_norm_eps);
     }
 
-    linear_vec(logits_out, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, xb, cfg_.vocab_size, dim);
+    if (backend_ == BackendType::AVX2_Q4 && !lm_head_is_q4_) {
+        gemv_q8_0_avx2(logits_out, lm_head_q8_, xb, &arena_);
+    } else {
+        linear_vec(logits_out, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, xb, cfg_.vocab_size, dim,
+                   (has_q4_ && lm_head_is_q4_) ? &lm_head_q4_ : nullptr);
+    }
     if (kv_cache.prefix_caching_enabled()) {
         kv_cache.commit_tokens_for_apc(seq_id, &token, 1);
     }
@@ -861,12 +1013,19 @@ bool LlamaModel::forward_batch_decode(
     float* HB      = arena_.alloc_aligned<float>(static_cast<std::size_t>(B) * hidden);
     float* HB2     = arena_.alloc_aligned<float>(static_cast<std::size_t>(B) * hidden);
 
-    int8_t* xq_buf = nullptr;
-    float*  xs_buf = nullptr;
+    int8_t*  xq_buf = nullptr;
+    float*   xs_buf = nullptr;
+    int16_t* xu_buf = nullptr;
     if (backend_ == BackendType::AVX2_INT8 && has_q8_) {
         const int32_t padded_dim = layers_q8_[0].wq.padded_in_dim;
         xq_buf = arena_.alloc_aligned<int8_t>(static_cast<std::size_t>(B) * padded_dim);
         xs_buf = arena_.alloc_aligned<float>(static_cast<std::size_t>(B) * (padded_dim / kQ8GroupSize));
+        xu_buf = arena_.alloc_aligned<int16_t>(static_cast<std::size_t>(B) * (padded_dim / kQ8GroupSize));
+    } else if (backend_ == BackendType::AVX2_Q4 && has_q4_) {
+        const int32_t padded_dim = layers_q4_[0].wq.padded_in_dim;
+        xq_buf = arena_.alloc_aligned<int8_t>(static_cast<std::size_t>(B) * padded_dim);
+        xs_buf = arena_.alloc_aligned<float>(static_cast<std::size_t>(B) * (padded_dim / kQ4GroupSize));
+        xu_buf = arena_.alloc_aligned<int16_t>(static_cast<std::size_t>(B) * (padded_dim / kQ4GroupSize));
     }
 
     for (int32_t b = 0; b < B; ++b) {
@@ -875,6 +1034,8 @@ bool LlamaModel::forward_batch_decode(
                 X + static_cast<std::size_t>(b) * dim,
                 token_embedding_ + static_cast<std::size_t>(tokens[b]) * dim,
                 static_cast<std::size_t>(dim) * sizeof(float));
+        } else if (embed_is_q4_) {
+            dequantize_row_q4_0(X + static_cast<std::size_t>(b) * dim, embed_tokens_q4_, tokens[b]);
         } else {
             dequantize_row_q8_0(X + static_cast<std::size_t>(b) * dim, embed_tokens_q8_, tokens[b]);
         }
@@ -883,6 +1044,7 @@ bool LlamaModel::forward_batch_decode(
     for (int32_t l = 0; l < cfg_.n_layers; ++l) {
         const auto& fp = layers_fp32_[l];
         const auto* q8 = has_q8_ ? &layers_q8_[l] : nullptr;
+        const auto* q4 = has_q4_ ? &layers_q4_[l] : nullptr;
 
         for (int32_t b = 0; b < B; ++b) {
             float* xb_row = XB + static_cast<std::size_t>(b) * dim;
@@ -894,9 +1056,12 @@ bool LlamaModel::forward_batch_decode(
             }
         }
 
-        if (backend_ == BackendType::AVX2_INT8) {
-            quantize_rows_q8_0_avx2(XB, B, dim, q8->wq.padded_in_dim, xq_buf, xs_buf);
-            gemm_q8_0_qkv_prequant_avx2(Q, K, V, xq_buf, xs_buf, q8->wq, q8->wk, q8->wv, B);
+        if (backend_ == BackendType::AVX2_Q4) {
+            quantize_rows_q8_0_with_sums_avx2(XB, B, dim, q4->wq.padded_in_dim, xq_buf, xs_buf, xu_buf);
+            gemm_q4_0_qkv_prequant_avx2(Q, K, V, xq_buf, xs_buf, xu_buf, q4->wq, q4->wk, q4->wv, B);
+        } else if (backend_ == BackendType::AVX2_INT8) {
+            quantize_rows_q8_0_with_sums_avx2(XB, B, dim, q8->wq.padded_in_dim, xq_buf, xs_buf, xu_buf);
+            gemm_q8_0_qkv_prequant_avx2(Q, K, V, xq_buf, xs_buf, q8->wq, q8->wk, q8->wv, B, xu_buf);
         } else {
             linear_mat(Q, XB, fp.wq, nullptr, B, dim, dim);
             linear_mat(K, XB, fp.wk, nullptr, B, kv_dim, dim);
@@ -919,7 +1084,7 @@ bool LlamaModel::forward_batch_decode(
 
         kv_cache.paged_attention_batch_decode(seq_ids, l, Q, AttnOut, use_avx2, &arena_);
 
-        linear_mat(XB, AttnOut, fp.wo, q8 ? &q8->wo : nullptr, B, dim, dim);
+        linear_mat(XB, AttnOut, fp.wo, q8 ? &q8->wo : nullptr, B, dim, dim, q4 ? &q4->wo : nullptr);
         vec_add_inplace(X, XB, B * dim);
 
         for (int32_t b = 0; b < B; ++b) {
@@ -932,9 +1097,12 @@ bool LlamaModel::forward_batch_decode(
             }
         }
 
-        if (backend_ == BackendType::AVX2_INT8) {
-            quantize_rows_q8_0_avx2(XB, B, dim, q8->w_gate.padded_in_dim, xq_buf, xs_buf);
-            gemm_q8_0_gate_up_swiglu_prequant_avx2(HB, xq_buf, xs_buf, q8->w_gate, q8->w_up, B);
+        if (backend_ == BackendType::AVX2_Q4) {
+            quantize_rows_q8_0_with_sums_avx2(XB, B, dim, q4->w_gate.padded_in_dim, xq_buf, xs_buf, xu_buf);
+            gemm_q4_0_gate_up_swiglu_prequant_avx2(HB, xq_buf, xs_buf, xu_buf, q4->w_gate, q4->w_up, B);
+        } else if (backend_ == BackendType::AVX2_INT8) {
+            quantize_rows_q8_0_with_sums_avx2(XB, B, dim, q8->w_gate.padded_in_dim, xq_buf, xs_buf, xu_buf);
+            gemm_q8_0_gate_up_swiglu_prequant_avx2(HB, xq_buf, xs_buf, q8->w_gate, q8->w_up, B, xu_buf);
         } else {
             linear_mat(HB,  XB, fp.w_gate, nullptr, B, hidden, dim);
             linear_mat(HB2, XB, fp.w_up,   nullptr, B, hidden, dim);
@@ -945,7 +1113,7 @@ bool LlamaModel::forward_batch_decode(
             }
         }
 
-        linear_mat(XB, HB, fp.w_down, q8 ? &q8->w_down : nullptr, B, dim, hidden);
+        linear_mat(XB, HB, fp.w_down, q8 ? &q8->w_down : nullptr, B, dim, hidden, q4 ? &q4->w_down : nullptr);
         vec_add_inplace(X, XB, B * dim);
     }
 
@@ -959,7 +1127,12 @@ bool LlamaModel::forward_batch_decode(
         }
     }
 
-    linear_mat(logits_out, XB, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, B, cfg_.vocab_size, dim);
+    if (backend_ == BackendType::AVX2_Q4 && !lm_head_is_q4_) {
+        gemm_q8_0_avx2(logits_out, XB, lm_head_q8_, B, &arena_);
+    } else {
+        linear_mat(logits_out, XB, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, B, cfg_.vocab_size, dim,
+                   (has_q4_ && lm_head_is_q4_) ? &lm_head_q4_ : nullptr);
+    }
     if (kv_cache.prefix_caching_enabled()) {
         for (int32_t b = 0; b < B; ++b) {
             kv_cache.commit_tokens_for_apc(seq_ids[b], &tokens[b], 1);
@@ -1098,6 +1271,8 @@ bool LlamaModel::forward_prefill_chunk(
                 X + static_cast<std::size_t>(m) * dim,
                 token_embedding_ + static_cast<std::size_t>(tokens[m]) * dim,
                 static_cast<std::size_t>(dim) * sizeof(float));
+        } else if (embed_is_q4_) {
+            dequantize_row_q4_0(X + static_cast<std::size_t>(m) * dim, embed_tokens_q4_, tokens[m]);
         } else {
             dequantize_row_q8_0(X + static_cast<std::size_t>(m) * dim, embed_tokens_q8_, tokens[m]);
         }
@@ -1110,6 +1285,7 @@ bool LlamaModel::forward_prefill_chunk(
     for (int32_t l = 0; l < cfg_.n_layers; ++l) {
         const auto& fp = layers_fp32_[l];
         const auto* q8 = has_q8_ ? &layers_q8_[l] : nullptr;
+        const auto* q4 = has_q4_ ? &layers_q4_[l] : nullptr;
 
         for (int32_t m = 0; m < M; ++m) {
             float* xm = X + static_cast<std::size_t>(m) * dim;
@@ -1121,9 +1297,9 @@ bool LlamaModel::forward_prefill_chunk(
             }
         }
 
-        linear_mat(Q, XB, fp.wq, q8 ? &q8->wq : nullptr, M, dim, dim);
-        linear_mat(K, XB, fp.wk, q8 ? &q8->wk : nullptr, M, kv_dim, dim);
-        linear_mat(V, XB, fp.wv, q8 ? &q8->wv : nullptr, M, kv_dim, dim);
+        linear_mat(Q, XB, fp.wq, q8 ? &q8->wq : nullptr, M, dim, dim, q4 ? &q4->wq : nullptr);
+        linear_mat(K, XB, fp.wk, q8 ? &q8->wk : nullptr, M, kv_dim, dim, q4 ? &q4->wk : nullptr);
+        linear_mat(V, XB, fp.wv, q8 ? &q8->wv : nullptr, M, kv_dim, dim, q4 ? &q4->wv : nullptr);
 
         for (int32_t m = 0; m < M; ++m) {
             float* qm = Q + static_cast<std::size_t>(m) * dim;
@@ -1146,7 +1322,7 @@ bool LlamaModel::forward_prefill_chunk(
             kv_cache.paged_attention_decode(seq_id, l, qm, am, use_avx2, &arena_, start_pos + m + 1);
         }
 
-        linear_mat(XB, AttnOut, fp.wo, q8 ? &q8->wo : nullptr, M, dim, dim);
+        linear_mat(XB, AttnOut, fp.wo, q8 ? &q8->wo : nullptr, M, dim, dim, q4 ? &q4->wo : nullptr);
         vec_add_inplace(X, XB, M * dim);
 
         for (int32_t m = 0; m < M; ++m) {
@@ -1159,8 +1335,8 @@ bool LlamaModel::forward_prefill_chunk(
             }
         }
 
-        linear_mat(HB,  XB, fp.w_gate, q8 ? &q8->w_gate : nullptr, M, hidden, dim);
-        linear_mat(HB2, XB, fp.w_up,   q8 ? &q8->w_up   : nullptr, M, hidden, dim);
+        linear_mat(HB,  XB, fp.w_gate, q8 ? &q8->w_gate : nullptr, M, hidden, dim, q4 ? &q4->w_gate : nullptr);
+        linear_mat(HB2, XB, fp.w_up,   q8 ? &q8->w_up   : nullptr, M, hidden, dim, q4 ? &q4->w_up   : nullptr);
 
         if (use_avx2) {
             swiglu_avx2(HB, HB, HB2, M * hidden);
@@ -1168,7 +1344,7 @@ bool LlamaModel::forward_prefill_chunk(
             swiglu_naive(HB, HB, HB2, M * hidden);
         }
 
-        linear_mat(XB, HB, fp.w_down, q8 ? &q8->w_down : nullptr, M, dim, hidden);
+        linear_mat(XB, HB, fp.w_down, q8 ? &q8->w_down : nullptr, M, dim, hidden, q4 ? &q4->w_down : nullptr);
         vec_add_inplace(X, XB, M * dim);
 
         if (do_dump) {
@@ -1191,7 +1367,12 @@ bool LlamaModel::forward_prefill_chunk(
         write_bin_file(dump_dir + "/final_norm.bin", XB, static_cast<std::size_t>(M) * dim, append_dump);
         if (compute_logits && logits_out) {
             const float* last_xb = XB + static_cast<std::size_t>(M - 1) * dim;
-            linear_vec(logits_out, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, last_xb, cfg_.vocab_size, dim);
+            if (backend_ == BackendType::AVX2_Q4 && !lm_head_is_q4_) {
+                gemv_q8_0_avx2(logits_out, lm_head_q8_, last_xb, &arena_);
+            } else {
+                linear_vec(logits_out, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, last_xb, cfg_.vocab_size, dim,
+                           (has_q4_ && lm_head_is_q4_) ? &lm_head_q4_ : nullptr);
+            }
             write_bin_file(dump_dir + "/logits.bin", logits_out, static_cast<std::size_t>(cfg_.vocab_size), false);
         }
         if (kv_cache.prefix_caching_enabled()) {
@@ -1208,7 +1389,12 @@ bool LlamaModel::forward_prefill_chunk(
         } else {
             rmsnorm_naive(last_xb, last_x, final_norm_, dim, cfg_.rms_norm_eps);
         }
-        linear_vec(logits_out, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, last_xb, cfg_.vocab_size, dim);
+        if (backend_ == BackendType::AVX2_Q4 && !lm_head_is_q4_) {
+            gemv_q8_0_avx2(logits_out, lm_head_q8_, last_xb, &arena_);
+        } else {
+            linear_vec(logits_out, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, last_xb, cfg_.vocab_size, dim,
+                       (has_q4_ && lm_head_is_q4_) ? &lm_head_q4_ : nullptr);
+        }
     }
     if (kv_cache.prefix_caching_enabled()) {
         kv_cache.commit_tokens_for_apc(seq_id, tokens, M);
@@ -1240,6 +1426,33 @@ std::size_t LlamaModel::weight_int8_bytes() const noexcept {
     bytes += static_cast<std::size_t>(cfg_.dim) * sizeof(float);
     if (!q8_only_ || !tie_embeddings_) {
         bytes += lm_head_q8_.memory_bytes();
+    }
+    return bytes;
+}
+
+std::size_t LlamaModel::weight_q4_bytes() const noexcept {
+    if (!has_q4_) {
+        return 0;
+    }
+    std::size_t bytes = 0;
+    if (q4_only_) {
+        bytes += embed_is_q4_ ? embed_tokens_q4_.memory_bytes() : embed_tokens_q8_.memory_bytes();
+    } else {
+        bytes += static_cast<std::size_t>(cfg_.vocab_size) * cfg_.dim * sizeof(float);
+    }
+    for (int32_t l = 0; l < cfg_.n_layers; ++l) {
+        const auto& q4 = layers_q4_[l];
+        const auto& fp = layers_fp32_[l];
+        bytes += q4.wq.memory_bytes() + q4.wk.memory_bytes() + q4.wv.memory_bytes() + q4.wo.memory_bytes();
+        bytes += q4.w_gate.memory_bytes() + q4.w_up.memory_bytes() + q4.w_down.memory_bytes();
+        bytes += static_cast<std::size_t>(cfg_.dim) * 2 * sizeof(float);
+        if (fp.bq) bytes += static_cast<std::size_t>(cfg_.dim) * sizeof(float);
+        if (fp.bk) bytes += static_cast<std::size_t>(cfg_.kv_dim()) * sizeof(float);
+        if (fp.bv) bytes += static_cast<std::size_t>(cfg_.kv_dim()) * sizeof(float);
+    }
+    bytes += static_cast<std::size_t>(cfg_.dim) * sizeof(float);
+    if (!q4_only_ || !tie_embeddings_) {
+        bytes += lm_head_is_q4_ ? lm_head_q4_.memory_bytes() : lm_head_q8_.memory_bytes();
     }
     return bytes;
 }

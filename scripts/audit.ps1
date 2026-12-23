@@ -145,6 +145,23 @@ if (Test-Path "docs/PROGRESS.md") {
     Add-Result "docs.progress" "PASS" ("updated {0:N1} h ago" -f $age)
 } else { Add-Result "docs.progress" "WARN" "docs/PROGRESS.md missing" }
 
+# Local absolute drive URI hygiene check (excludes docs/reviews/*)
+$localPathHits = @()
+if ($hasCommits) {
+    $trackedFiles = @(git ls-files | Where-Object { $_ -notlike 'docs/reviews/*' })
+    foreach ($tf in $trackedFiles) {
+        if (Test-Path $tf) {
+            $m = @(Select-String -Path $tf -Pattern 'file:///[a-zA-Z]:/' -ErrorAction SilentlyContinue)
+            if ($m.Count -gt 0) { $localPathHits += $m }
+        }
+    }
+}
+if ($localPathHits.Count -gt 0) {
+    Add-Result "docs.local-paths" "FAIL" ("{0} local file:/// drive URIs found outside docs/reviews/" -f $localPathHits.Count)
+} else {
+    Add-Result "docs.local-paths" "PASS" "0 local drive URIs in tracked files"
+}
+
 if ($Since -and $hasCommits) {
     Section "Test integrity since $Since"
     $diff = git diff "$Since..HEAD" -- tests

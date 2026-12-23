@@ -22,6 +22,7 @@ enum class MinfDType : uint32_t {
     BF16 = 2,
     Q8_0 = 3,
     U8   = 4,
+    Q4_0 = 5,
 };
 
 /**

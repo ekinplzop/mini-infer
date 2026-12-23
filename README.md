@@ -2,21 +2,34 @@
 
 ![CI](https://github.com/ekinplzop/mini-infer/actions/workflows/ci.yml/badge.svg)
 
-`mini-infer` is a dependency-free, modern **C++20** Transformer inference engine built from scratch that directly loads and runs **Qwen2.5-0.5B-Instruct**, **Qwen2.5-1.5B-Instruct**, and **Llama-3.2-1B-Instruct** (`FP32` and offline `Q8_0` `.minf v2` via zero-copy `mmap`). It implements a pure-C++ **Qwen2 & Llama-3 (`tiktoken`) Byte-Level BPE Tokenizer** (100.0% parity with HuggingFace across 3,000+ test cases), **Llama-3 piecewise frequency RoPE scaling**, **AVX2 + FMA + OpenMP** compute kernels, **`Q8_0` integer SIMD (`_mm256_maddubs_epi16`)**, **PagedAttention KV Cache with Copy-on-Write prefix sharing**, and **strict zero-heap-allocation decode**.
+`mini-infer` is a dependency-free, modern **C++20** Transformer inference engine built from scratch that directly loads and runs **Qwen2.5-0.5B-Instruct**, **Qwen2.5-1.5B-Instruct**, and **Llama-3.2-1B-Instruct** (`FP32`, offline `Q8_0`, and offline `Q4_0` W4A8 `.minf v2` via zero-copy `mmap`). It implements a pure-C++ **Qwen2 & Llama-3 (`tiktoken`) Byte-Level BPE Tokenizer** (100.0% parity with HuggingFace across 4,298+ cases), **Llama-3 piecewise frequency RoPE scaling**, a **zero-alloc C++20 hybrid spin `ThreadPool`**, **runtime CPUID-dispatched `AVX-VNNI` (`w + 128` zero-DRAM-traffic `_mm256_dpbusd_epi32`) + AVX2/FMA/F16C** compute kernels, **single-pass Online Softmax + F16C `FP16` Paged KV Cache with 64-bit chained Block-Hash Automatic Prefix Caching (Knuth-R LRU) & CoW**, **token-budgeted Chunked Prefill**, and **strict zero-heap-allocation single & batched decode**.
+
+## `v1.1 -> v2.0` Four-Bottleneck Evolution & Performance Leap
+
+Measured on **Intel Core i5-13500HX (6P + 8E, 24 MB L3, AVX2 + FMA + F16C + AVX-VNNI)**, real `Qwen2.5-0.5B-Instruct` & `Qwen2.5-1.5B-Instruct` weights (`p=128, n=64`, P-core affinity `0x0FFF`, `High` priority):
+
+| Bottleneck | `v1.1` Baseline | `v2.0` Upgrade | Verified Measured Leap |
+| :--- | :--- | :--- | :--- |
+| **1. KV Capacity & Attention Scratch** | 2-pass Softmax (`scores` in Arena) + `FP32` KV (`170` blocks in `64 MB`) | Single-pass **Online Softmax** (`0 B` Arena scores) + **F16C `FP16` KV** (`341` blocks) | **`64 MB` concurrency: `17 -> 34` reqs (`2.00x`, `34.0x` vs static pre-alloc)**; `32/32` Greedy parity (`0.0141%` FP32-model PPL diff) |
+| **2. Manual Prefix Sharing & Head-of-Line ITL** | Manual static prefix fork + full-prompt admission + `100k`-step D1 edge deadlock | **64-bit Block-Hash APC** (Knuth-R tombstone-free hash + O(1) LRU) + **Chunked Prefill (`128`)** + Hold-and-Wait fix | APC **`64.00%` hit / `1.54x` TTFT**; `1042`-tok prompt **P99 ITL `5700.85 -> 1785.93 ms` (`3.19x` lower, max `4.28x`)**; Batch **`0` heap allocs** |
+| **3. OpenMP Barriers & Portable-Only AVX2** | OpenMP fork-join barriers + portable AVX2 only (`0.5B Q8_0 t=4`: `52.69 tok/s`) | Zero-alloc **C++20 hybrid spin `ThreadPool`** + **CPUID `AVX-VNNI` (`w + 128`, 0 extra weight bytes)** | `0.5B Q8_0 t=4`: **`52.69 -> 68.91 tok/s` (`+30.8%`)**; Prefill **`+13%` (`t=1`) / `+11%` (`t=4`)** from VNNI; `t=1` **`1.20x`** & `t=4` **`93.0%`** vs `llama.cpp b13418` |
+| **4. DRAM Weight Ceiling & CRC32 Audit** | `Q8_0` floor (`530 MB` / `1,657 MB`) + bit-serial CRC32 (`297.0 s` on `14.2 GB`) | Offline **`Q4_0` W4A8** (`18 B/grp`, `7.11x` body, `embed=Q8_0`) + **`constexpr` Slicing-by-8 CRC32** | **`0.5B Q4_0`: `338.28 MB`, `89.85 tok/s` (`1.32x` vs Q8_0, `1.21x` vs `llama.cpp` Q8_0)**; **`1.5B Q4_0`: `953.78 MB`, `34.07 tok/s` (`1.51x`)**; CRC32 **`14.1x`** faster (`21.1 s`) |
 
 ## Supported Models (Verified Real-Model Matrix)
 
-Measured on **Intel Core i5-13500HX (6P + 8E, 24 MB L3, AVX2 + FMA)**, `p=128, n=64`, `Q8_0` `t=4` P-core affinity (`High`, `0x0FFF`):
+Measured on **Intel Core i5-13500HX (6P + 8E, 24 MB L3, AVX2 + FMA + F16C + AVX-VNNI)**, `p=128, n=64`, `t=4` P-core affinity (`High`, `0x0FFF`):
 
-| Model | Arch / GQA | `Q8_0` Weight MB (`mmap`) | HF FP32 Max L2 Err / Greedy | Tokenizer Parity vs HF | `Q8_0` PPL Diff | Prefill (`t=4`) | Decode (`t=4`) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Qwen2.5-0.5B-Instruct`** | 24L, `d=896`, 14:2, QKV bias | **530.24 MB** (`3.55x`) | `6.083e-6` / **`32/32`** | **`1,758/1,758`** (100%) | **`0.7893%`** | **204.64 tok/s** (20t peak `368.52`) | **52.69 tok/s** (sweep peak `54.48`) |
-| **`Llama-3.2-1B-Instruct`** | 16L, `d=2048`, 32:8, Llama-3 RoPE | **1,326.07 MB** (`3.54x`) | `2.135e-6` / **`32/32`** | **`1,290/1,290`** (100%) | **`0.1917%`** | **87.57 tok/s** | **25.02 tok/s** |
-| **`Qwen2.5-1.5B-Instruct`** | 28L, `d=1536`, 12:2, QKV bias | **1,656.62 MB** (`3.55x`) | `3.239e-5` / **`32/32`** | **`1,250/1,250`** (100%) | **`1.0143%`** | **61.32 tok/s** | **20.07 tok/s** |
+| Model | Arch / GQA | `Q8_0` Weight MB (`mmap`) | `Q4_0` Weight MB (`mmap`) | HF FP32 Max L2 Err / Greedy | Tokenizer Parity vs HF | `Q8_0` / `Q4_0` PPL Diff | `Q8_0` Prefill / Decode (`t=4`, `v2.0`) | `Q4_0` Decode (`t=4`, `v2.0`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen2.5-0.5B-Instruct`** | 24L, `d=896`, 14:2, QKV bias | **530.24 MB** (`3.55x`) | **338.28 MB** (`5.57x` total) | `6.083e-6` / **`32/32`** | **`1,758/1,758`** (100%) | `0.81%` / `21.38%`* | **293.26 / 68.18 tok/s** (AVX2 `68.91`) | **89.85 tok/s** (`1.32x`) |
+| **`Llama-3.2-1B-Instruct`** | 16L, `d=2048`, 32:8, Llama-3 RoPE | **1,326.07 MB** (`3.54x`) | — | `2.135e-6` / **`32/32`** | **`1,290/1,290`** (100%) | **`0.19%`** / — | 87.57 / 25.02 tok/s (`v1.1` OpenMP) | — |
+| **`Qwen2.5-1.5B-Instruct`** | 28L, `d=1536`, 12:2, QKV bias | **1,656.62 MB** (`3.55x`) | **953.78 MB** (`5.97x` total) | `3.239e-5` / **`32/32`** | **`1,250/1,250`** (100%) | `1.11%` / `8.88%`* | **85.98 / 22.61 tok/s** | **34.07 tok/s** (`1.51x`) |
 
-> *Effective DDR5 Decode Bandwidth Consistency*: `530×52.7 ≈ 27.3 GB/s`, `1326×25.0 ≈ 32.4 GB/s`, `1657×20.1 ≈ 32.5 GB/s` — confirming decode throughput scales inversely with `Q8_0` weight size right against the DRAM bandwidth ceiling.
+> \* **Q4_0 Scale Choice Note**: `export_hf.py` uses asymmetric range-preserving scale `d = max(max/7, -min/8)` with `embed_tokens` in `Q8_0` (`tie_word_embeddings=1`). On the 259-token bilingual PPL benchmark, this achieves **2.16x lower PPL degradation** on `Qwen2.5-1.5B` (`+8.88%`) than `llama.cpp`'s standard signed `d = max / -8.0` (`+19.18%`), while preserving coherent multi-turn Chinese/English & C++ code generation (see `v2.0` smoke test below). Smaller `0.5B` models are inherently more sensitive to 4-bit weight quantization (`+21.38%`), so `Q8_0` is recommended for `0.5B` quality and `Q4_0` for peak speed / `1.5B` sub-1 GB footprint.
 
-*(Cross-platform CI configured via [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for `ubuntu-latest` GCC and `windows-latest` MSYS2 MinGW64 `-Werror` builds + `mini_infer_tests`.)*
+> *Effective DDR5 Decode Bandwidth Consistency (`v2.0`, `t=4` P-cores)*: `338×89.85 ≈ 30.4 GB/s`, `530×68.91 ≈ 36.5 GB/s`, `954×34.07 ≈ 32.5 GB/s`, `1657×22.61 ≈ 37.5 GB/s` — decode throughput tracks weight bytes right against dual-channel DDR5 bandwidth.
+
+*(Cross-platform CI configured via [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for `ubuntu-latest` GCC and `windows-latest` MSYS2 MinGW64 `-Werror` builds + `mini_infer_tests`. **`-mavxvnni` is NOT enabled globally** — AVX-VNNI kernels compile per-function via `__attribute__((target("avx2,fma,avxvnni")))` with runtime CPUID + `XGETBV` dispatch so AMD EPYC runners never hit `SIGILL`.)*
 
 ---
 
@@ -24,21 +37,24 @@ Measured on **Intel Core i5-13500HX (6P + 8E, 24 MB L3, AVX2 + FMA)**, `p=128, n
 
 ```mermaid
 flowchart LR
-    HF["HF safetensors + tokenizer.json"] -->|"tools/export_hf.py (--quant fp32|q8_0)"| MINF[".minf v2 (64B Header + 128B Tensor Dir + CRC32)"]
-    MINF -->|"mmap zero-copy"| W["FP32 / Q8_0 Weight Views"]
+    HF["HF safetensors + tokenizer.json"] -->|"tools/export_hf.py (--quant fp32|q8_0|q4_0)"| MINF[".minf v2 (64B Header + 128B Dir + Slicing-by-8 CRC32)"]
+    MINF -->|"mmap zero-copy"| W["FP32 / Q8_0 / Q4_0 Weight Views"]
     REQ["Text Prompt / --chat"] --> TOK["Pure-C++ Qwen2 & Llama-3 BPE (NFC/No-NFC + 7-branch Split)"]
-    TOK --> FWD["Chunked Prefill (4xM Q8 GEMM) & Decode (Fused QKV/MLP)"]
+    TOK --> SCHED["ContinuousBatchScheduler (Chunked Prefill + Block-Hash APC + Per-Req RNG)"]
+    SCHED -->|"M > 1 Prefill / B >= 1 Decode"| FWD["LlamaModel (C++20 Spin ThreadPool + CPUID AVX-VNNI / AVX2)"]
     W --> FWD
-    KV["PagedKVCache (Block Pool + CoW) + ArenaAllocator"] <--> FWD
+    KV["PagedKVCache (FP32 / F16C FP16 + Online Softmax + Knuth-R LRU + CoW)"] <--> FWD
+    ARENA["ArenaAllocator + ArenaScope (0 Heap Allocs)"] <--> FWD
     FWD --> SMP["Zero-Alloc Top-K/Top-P Sampler"] --> OUT["Streaming UTF-8 Output"]
 ```
 
-### Verified Engineering Highlights (Phases 0 – 8)
-- **Exact HuggingFace Alignment**: All 26 tensors (`embedding`, `layer_00..23`, `final_norm`, `logits`) match HF `Qwen2.5-0.5B-Instruct` FP32 with worst L2 relative error **`6.083e-06`** (`< 1e-3` gate) and **`32/32`** exact greedy token match.
-- **Pure-C++ Qwen2 Byte-Level BPE + Streaming UTF-8**: Zero external runtime dependencies (no `std::regex`, no JSON lib); implements Special Token splitting, UAX #15 NFC, 7-branch codepoint pre-tokenizer, min-heap BPE merges, and `StreamingDecoder` byte buffering (`1250/1250` parity gate + `508/508` adversarial blind test = **`1,758/1,758`** 100% match with HF `AutoTokenizer`).
-- **Proven Zero-Heap-Allocation Decode**: Pre-allocated 64B-aligned `ArenaAllocator` (`ArenaScope` RAII rollback), pre-reserved `PagedKVCache` block tables, and min-heap Top-K `Sampler` — verified via global `operator new` / `new[]` hooks to perform **`0` heap allocations** across 64 consecutive decode steps (spanning 4+ KV blocks, both FP32 & INT8, greedy & Top-K/Top-P sampling).
-- **Offline `Q8_0` `.minf v2` + Quantization Quality**: Compresses `Qwen2.5-0.5B-Instruct` from **1,884.59 MB** (`FP32`) to **530.24 MB** (`Q8_0`, **3.55x** reduction) with Teacher-Forced Perplexity difference **`0.7893%`** (`< 1%` gate: `81.633` FP32 vs `80.989` Q8_0 on 259 tokens).
-- **Batched Decode GEMM + Continuous Batching + CoW Prefix Sharing**: Merges all active sequences per step into `[B, dim]` Batched GEMMs (fused QKV & Gate/Up+SwiGLU Q8 kernels, `nb`-outer L1 tiling so 530 MB weights stream once per step) alongside `(b, h)`-parallel `PagedAttention` and `fork_sequence` Copy-on-Write — **10/10** exact greedy concurrency parity across both `FP32` and `Q8_0` even under tight-KV preemption + CoW.
+### Verified Engineering Highlights (`v2.0.0`, Phases 0 – 11)
+- **Exact HuggingFace Alignment**: All 26 tensors (`embedding`, `layer_00..23`, `final_norm`, `logits`) match HF `Qwen2.5-0.5B-Instruct` FP32 with worst L2 relative error **`6.083e-06`** (`< 1e-3` gate) and **`32/32`** exact greedy token match; `Llama-3.2-1B` achieves **`2.135e-06`** and `Qwen2.5-1.5B` **`3.239e-05`**.
+- **Pure-C++ Qwen2 & Llama-3 Byte-Level BPE + Streaming UTF-8**: Zero external runtime dependencies (no `std::regex`, no JSON lib); implements Special Token splitting, UAX #15 NFC (skipped for Llama-3), 7-branch codepoint pre-tokenizer (`\p{N}` vs `\p{N}{1,3}`), min-heap BPE merges, and `StreamingDecoder` byte buffering (**`4,298/4,298`** gate cases + **`1,142`** blind adversarial cases = 100% match vs HF `AutoTokenizer`).
+- **Proven Zero-Heap-Allocation Single & Batched Decode**: Pre-allocated 64B-aligned `ArenaAllocator` (`ArenaScope` RAII rollback), `0 B` Attention `scores` via single-pass Online Softmax, pre-reserved `PagedKVCache` block tables & scheduler vectors, min-heap Top-K `Sampler`, and function-pointer trampoline `ThreadPool` — verified via global `::operator new` / `new[]` hooks (`nm` `_Znwy` bound) to perform **`0` heap allocations** across 64-step single decode, 32-step `B=4` batched decode (`FP32+FP32KV`, `Q8_0+FP16KV`, `Q4_0+FP16KV`), and 200 `ThreadPool` dispatches.
+- **Offline `Q8_0` & `Q4_0` W4A8 + Zero-Traffic `AVX-VNNI`**: `Q8_0` (`3.55x`, `0.19%–1.11%` PPL diff) shifts weights in-register (`w + 128`) with `_mm256_dpbusd_epi32` to eliminate extra weight-sum DRAM streams; `Q4_0` (`18 B/grp = 7.11x` body, split-half nibble packing + FP16 scales) uses `sum(q_w * q_x) - 8 * sum(q_x)` with zero inner-loop sign flips, boosting `1.5B` decode **`1.51x`** (`22.61 -> 34.07 tok/s`) and `0.5B` decode to **`89.85 tok/s`**.
+- **Single-Pass Online Softmax + F16C `FP16` KV + Block-Hash APC (LRU)**: Eliminates `scores` materialization, doubles `64 MB` KV capacity (`17 -> 34` active sequences, `34.0x` vs static pre-alloc), automatically caches full 16-token blocks via 64-bit chained hashes + Knuth Algorithm R open-addressing map + intrusive O(1) LRU (`64.00%` hit, `1.54x` TTFT), and preserves `used + free + evictable == total` & `physical_utilization <= 1.0`.
+- **Batched Decode GEMM + Chunked Prefill + Continuous Batching**: L1-reused `nb`-outer Batched GEMMs + fused QKV/SwiGLU + token-budgeted Chunked Prefill (`3.19x` lower P99 ITL) + Hold-and-Wait deadlock fix (Review 6 Bug D1) — **`10/10`** exact greedy concurrency parity across both `FP32` and `Q8_0` even under tight-KV preemption + CoW.
 
 ---
 
@@ -71,12 +87,18 @@ Measured on **13th Gen Intel Core i5-13500HX (6P + 8E = 20 Threads, 24 MB L3, AV
 | `AVX2_FP32` (4t) | 0.783 ms | 21.41 GB/s | 6.77x |
 | `AVX2_INT8 Q8_0` (4t) | **0.443 ms** | 10.65 GB/s | **11.96x** (**1.77x** vs AVX2 FP32) |
 
-### 4. Same-Machine CPU Comparison vs Official `llama.cpp` (`b13418`, `qwen2.5-0.5b-instruct-q8_0.gguf`, `-ngl 0 -p 128 -n 64`)
+### 4. `v2.0` Same-Machine P-Core Comparison vs Official `llama.cpp` (`b13418`, `qwen2.5-0.5b-instruct-q8_0.gguf`, `-ngl 0 -p 128 -n 64`)
 
-| Engine / Config | Single-Thread Decode (`t=1`) | Matched `t=4` Decode | Peak Decode | Peak Prefill (`t=20`) |
-| :--- | :---: | :---: | :---: | :---: |
-| **`llama.cpp` (`b13418` Alderlake AVX-VNNI)** | 20.62 tok/s | 59.66 ~ 71.97 tok/s | 89.12 (`t=14`) ~ 92.65 (`t=12`) | 423.98 ~ 425.03 tok/s |
-| **`mini-infer` (Portable AVX2 + OpenMP)** | **25.38 tok/s** (**1.23x**) | **54.48 tok/s** (**75.7%–91.3%**) | **54.48 tok/s** (`t=4`, **58.8%–61.1%**) | **368.52 tok/s** (**86.7%–86.9%**) |
+*(Both engines pinned to P-cores `0x0FFF`, `High` priority; `build/bench_phase11.json` vs `llama-bench -r 2`)*
+
+| Threads | `llama.cpp` (`b13418` AVX-VNNI) `pp128` / `tg64` | `v1.1` (`OpenMP + AVX2`) `pp128` / `tg64` | **`v2.0` (`Spin Pool + AVX2`) `pp128` / `tg64`** | **`v2.0` (`Spin Pool + AVX-VNNI w+128`) `pp128` / `tg64`** | `v2.0 / llama.cpp` (`tg64`) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| **`t = 1`** | 97.56 / 26.08 tok/s | 68.87 / 25.38 tok/s | 81.36 / 31.06 tok/s | **92.16 / 31.32 tok/s** (`+13.3%` pp) | **1.20x** (`94.5%` pp) |
+| **`t = 4`** | 335.85 / 74.10 tok/s | 252.65 / 54.48 tok/s | 265.04 / **68.91 tok/s** | **293.26** / 68.18 tok/s (`+10.6%` pp) | **92.0%–93.0%** (`87.3%` pp) |
+| **`t = 8`** | 404.16 / 84.62 tok/s | 315.11 / 51.99 tok/s | 338.01 / 61.54 tok/s | **367.96 / 61.64 tok/s** (`+8.9%` pp) | **72.8%** (`91.0%` pp) |
+| **`t = 12`** | 525.64 / 75.39 tok/s | 348.68 / 48.96 tok/s | 338.04 / **54.43 tok/s** | **352.47** / 51.49 tok/s (`+4.3%` pp) | **72.2%** (`67.1%` pp) |
+
+> *Bonus*: On `Qwen2.5-0.5B-Instruct`, `mini-infer v2.0 Q4_0 W4A8` (`338.28 MB`) reaches **`89.85 tok/s`** at `t=4` — **`1.21x` faster** than `llama.cpp Q8_0` (`74.10 tok/s`).
 
 ### 5. Matched P-Core `B=8` Batched Decode vs `llama-batched-bench` (`Qwen2.5-0.5B-Instruct Q8_0`, `-ngl 0 -npp 128 -ntg 64`)
 
@@ -176,15 +198,15 @@ cmake --build build -j
 
 ### 2. Export `.minf v2` (Qwen2.5 & Llama-3.2), Inspect CRC32 & Chat
 ```powershell
-# Qwen2.5-0.5B / 1.5B-Instruct (streaming exporter keeps RAM < 1 GB)
-python tools/export_hf.py --hf-dir models/Qwen2.5-0.5B-Instruct --out models/qwen2.5-0.5b-instruct-fp32.minf --quant fp32
+# Qwen2.5-0.5B / 1.5B-Instruct (streaming exporter keeps RAM < 1 GB; supports fp32 / q8_0 / q4_0)
 python tools/export_hf.py --hf-dir models/Qwen2.5-0.5B-Instruct --out models/qwen2.5-0.5b-instruct-q8_0.minf --quant q8_0
-python tools/export_hf.py --hf-dir models/Qwen2.5-1.5B-Instruct --out models/qwen2.5-1.5b-instruct-q8_0.minf --quant q8_0
+python tools/export_hf.py --hf-dir models/Qwen2.5-1.5B-Instruct --out models/qwen2.5-1.5b-instruct-q4_0.minf --quant q4_0
 
 # Llama-3.2-1B-Instruct (auto-sets kMinfFlagLlama3Rope + kMinfFlagLlama3Tokenizer; auto-detects Llama-3 Instruct chat template)
 python tools/export_hf.py --hf-dir models/Llama-3.2-1B-Instruct --out models/llama-3.2-1b-instruct-q8_0.minf --quant q8_0
 
 .\build\mini_infer_cli.exe --model models/qwen2.5-0.5b-instruct-q8_0.minf --inspect
+.\build\mini_infer_cli.exe --model models/qwen2.5-1.5b-instruct-q4_0.minf --chat --backend q4 --kv-dtype fp16 --threads 4 --max-tokens 192
 .\build\mini_infer_cli.exe --model models/llama-3.2-1b-instruct-q8_0.minf --chat --backend int8 --threads 4 --max-tokens 192
 ```
 
@@ -208,14 +230,14 @@ powershell -ExecutionPolicy Bypass -File scripts/audit.ps1
 mini-infer/
 ├── include/mini_infer/       # Public headers (config, memory, mmap, kernels, paged_kv_cache, model, scheduler, sampler, tokenizer)
 ├── src/
-│   ├── core/                 # 64B aligned ArenaAllocator (+ ArenaScope) & cross-platform MMapFile
-│   ├── ops/                  # Naive FP32, AVX2+FMA+OpenMP FP32, Q8_0 INT8 L1-tiled GEMM & fused QKV/MLP kernels
-│   ├── kv_cache/             # PagedKVCacheManager (block pool, ref-counting, CoW, parallel GQA batch decode)
-│   ├── model/                # LlamaModel (chunked prefill, zero-alloc decode, forward_batch_decode, Q8_0 mmap)
-│   ├── engine/               # Zero-alloc Top-K/Top-P Sampler, pure-C++ Qwen2 & Llama-3 BPE Tokenizer, ContinuousBatchScheduler
-│   └── cli/                  # mini_infer_cli (--chat, --inspect, --dump, --tokenize-batch, --eval-ppl)
-├── tests/                    # 13 unit test suites (zero-alloc decode, M=600 prefill, KV conservation, CB parity, Llama-3 RoPE/BPE)
-├── benchmarks/               # bench_engine.cpp (Phase 5) & bench_phase6.cpp (Phase 6 real-model Gates 1-4)
+│   ├── core/                 # 64B aligned ArenaAllocator (+ ArenaScope), MMapFile & zero-alloc hybrid spin ThreadPool
+│   ├── ops/                  # Naive FP32, AVX2+FMA FP32, CPUID AVX-VNNI (w+128), Q8_0 & Q4_0 W4A8 L1-tiled/fused kernels
+│   ├── kv_cache/             # PagedKVCacheManager (FP32/F16C FP16, Online Softmax, Block-Hash APC + Knuth-R LRU, CoW)
+│   ├── model/                # LlamaModel (chunked prefill, zero-alloc single/batch decode, Q8_0/Q4_0 mmap)
+│   ├── engine/               # Zero-alloc Top-K/Top-P Sampler, pure-C++ Qwen2 & Llama-3 BPE, ContinuousBatchScheduler
+│   └── cli/                  # mini_infer_cli (--chat, --backend q4|int8|avx2, --kv-dtype fp16|fp32, --inspect, --eval-ppl)
+├── tests/                    # 20 unit test suites (Online Softmax, FP16 KV, APC LRU, D1 deadlock, 0-alloc, Spin Pool, VNNI, Q4_0)
+├── benchmarks/               # bench_engine.cpp (P5), bench_phase6.cpp (P6), bench_phase10.cpp (P10), bench_phase11.cpp (P11)
 ├── tools/                    # export_hf.py, dump_reference.py, compare_golden.py, tokenizer_cases.py, eval_ppl.py, verify_phase6.py
 ├── scripts/                  # Reviewer audit harness (audit.ps1)
 └── docs/                     # DESIGN.md, ARCHITECTURE_AND_INTERVIEW.md, ROADMAP.md, PROGRESS.md, reviews/
@@ -227,7 +249,7 @@ mini-infer/
 
 | Document | Purpose |
 | :--- | :--- |
-| [docs/DESIGN.md](docs/DESIGN.md) | Systems design whitepaper: `.minf v2` byte layout, `ArenaScope` zero-alloc lifecycle, `Q8_0` `maddubs` overflow proof, `PagedKVCache` CoW state machine & Roofline analysis |
-| [docs/ARCHITECTURE_AND_INTERVIEW.md](docs/ARCHITECTURE_AND_INTERVIEW.md) | Complete Phase 0–9 benchmark scorecard, **3 ready-to-paste resume descriptions**, and **15 deep-dive interview Q&As with debugging stories** |
+| [docs/DESIGN.md](docs/DESIGN.md) | Systems design whitepaper: `.minf v2`, Online Softmax + `FP16` KV, Block-Hash APC (Knuth-R LRU), Chunked Prefill + D1 deadlock proof, Spin `ThreadPool`, `w+128` AVX-VNNI & `Q4_0` W4A8 |
+| [docs/ARCHITECTURE_AND_INTERVIEW.md](docs/ARCHITECTURE_AND_INTERVIEW.md) | `v1.1 -> v2.0` evolution table, Phase 0–11 scorecard, **3 ready-to-paste resume descriptions**, and **20 deep-dive interview Q&As with debugging stories** |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Phase-by-phase engineering plan, verification gates, and collaboration rules |
 | [docs/PROGRESS.md](docs/PROGRESS.md) | Chronological milestone log, audit summaries, and test outputs |

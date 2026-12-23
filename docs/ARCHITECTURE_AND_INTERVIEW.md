@@ -1,6 +1,17 @@
 # `mini-infer` 系统架构总览、简历定稿与高频深水区面试宝典
 
-> 本指南全部基于 **真实 `Qwen2.5-0.5B-Instruct`、`Qwen2.5-1.5B-Instruct` 与 `Llama-3.2-1B-Instruct`（`FP32` 与离线 `Q8_0`）** 在 **Intel Core i5-13500HX（6P + 8E = 20 线程，24 MB L3，AVX2+FMA）** 上的实测与审核门禁数据撰写（无任何合成权重占位数据）。深入底层实现细节与 Mermaid 状态机图请参阅 [DESIGN.md](DESIGN.md)。
+> 本指南全部基于 **真实 `Qwen2.5-0.5B-Instruct`、`Qwen2.5-1.5B-Instruct` 与 `Llama-3.2-1B-Instruct`（`FP32`、离线 `Q8_0` 与离线 `Q4_0` W4A8）** 在 **Intel Core i5-13500HX（6P + 8E = 20 线程，24 MB L3，AVX2+FMA+F16C+AVX-VNNI）** 上的实测与审核门禁数据撰写（无任何合成权重占位数据）。深入底层实现细节与 Mermaid 状态机图请参阅 [DESIGN.md](DESIGN.md)。
+
+---
+
+## 〇、`v1.1 -> v2.0` 四大瓶颈演进与性能跃升总表
+
+| 核心瓶颈维度 | `v1.1` 基线 | `v2.0` 架构升级 | 真实模型实测跃升（i5-13500HX P 核 `0x0FFF`, `High`） |
+| :--- | :--- | :--- | :--- |
+| **1. KV 容量与 Attention 临时缓冲** | 双遍 Softmax（`Arena` 物化 `scores`）+ `FP32` KV（`64 MB` 仅 `170` 块） | 单遍 **Online Softmax**（`0 B` Arena scores）+ **F16C `FP16` KV**（`341` 块） | **`64 MB` 并发 `17 -> 34`（`2.00x`, `34.0x` vs 连续预分配）**，`32/32` Greedy 一致（FP32 模型 PPL 差 **`0.0141%`**） |
+| **2. 自动前缀复用与长 Prompt 尾延迟** | 手动静态前缀分叉 + 整段 Prefill 队头阻塞 + D1 边界死锁 | **64-bit 链式 Block-Hash APC**（Knuth-R 无墓碑哈希 + O(1) LRU）+ **Chunked Prefill (`128`)** + 破除 Hold-and-Wait | APC 命中 **`64.00%` / `1.54x` TTFT**；`1042`-tok 插入 **P99 ITL `5700.85 -> 1785.93 ms`（降 `3.19x`, max `4.28x`）**；Batch **`0` 堆分配** |
+| **3. OpenMP 屏障开销与 AVX2 指令天花板** | 高频 OpenMP fork-join + 仅便携 AVX2（`0.5B Q8_0 t=4`: `52.69 tok/s`） | 零分配 **C++20 混合自旋 `ThreadPool`** + **CPUID `AVX-VNNI`（`w+128` 零额外权重流量）** | `0.5B Q8_0 t=4`: **`52.69 -> 68.91 tok/s`（`+30.8%`）**；VNNI Prefill **`+13%` (`t=1`) / `+11%` (`t=4`)**；对比 `llama.cpp` **`t=1` `1.20x`、`t=4` `93.0%`** |
+| **4. 权重内存墙与 CRC32 校验速度** | `Q8_0` 体积下限（`530 / 1,657 MB`）+ 逐 bit CRC32（`14.2 GB` 耗时 `297.0 s`） | 离线 **`Q4_0` W4A8**（`18 B/grp`, 主体 `7.11x`, `embed=Q8_0`）+ **`constexpr` Slicing-by-8 CRC32** | **`0.5B Q4_0`: `338.28 MB`, `89.85 tok/s`（`1.32x` vs Q8_0, `1.21x` vs `llama.cpp` Q8_0）**；**`1.5B Q4_0`: `953.78 MB`, `34.07 tok/s`（`1.51x`）**；CRC32 **`14.1x`** 提速（`21.1 s`） |
 
 ---
 
@@ -8,13 +19,13 @@
 
 | 验证维度 | 实测命令 / 工具 | 核心量化指标（100% 真实多模型实测） |
 | :--- | :--- | :--- |
-| **跨家族 HuggingFace 逐层对齐** | [compare_golden.py](..\tools\compare_golden.py) | `Qwen2.5-0.5B` 最大 L2 误差 **`6.083e-6`** (`32/32`)；`Qwen2.5-1.5B` **`3.239e-5`** (`32/32`)；**`Llama-3.2-1B`（`rope_type=llama3`）`2.135e-6` (`32/32`)** |
-| **纯 C++20 双家族 BPE 分词器** | [tokenizer_cases.py](..\tools\tokenizer_cases.py) | 零依赖手写（无 `std::regex`），支持 `QWEN2`（NFC + `\p{N}`）与 `LLAMA3`（无 NFC + `\p{N}{1,3}` + 动态 EOS）；`Qwen2.5-0.5B` **`1,758/1,758`**、`Qwen2.5-1.5B` **`1,250/1,250`**、**`Llama-3.2-1B` `1,290/1,290`（100.0% 零误差）** |
-| **离线 `Q8_0` 压缩与 PPL 质量** | [export_hf.py](..\tools\export_hf.py) + [eval_ppl.py](..\tools\eval_ppl.py) | 流式导出 `.minf v2`（`tie_word_embeddings=1`, CRC32 100% 通过）：`0.5B` `530 MB` (**`0.79%`** PPL 差)、`Llama-3.2-1B` `1,326 MB` (**`0.19%`** PPL 差)、`1.5B` `1,657 MB` (**`1.01%`** PPL 差) |
-| **Decode 零堆分配铁证** | [test_all.cpp](..\tests\test_all.cpp) | 重载全局 `::operator new` / `new[]`（`nm` 核实 `_Znwy` 实绑定），64 步连续 Decode 跨 4+ KV 物理块严格 **`0` 次堆分配**（`13/13` 单测全过，含 Llama-3 RoPE/Tokenizer 回归） |
-| **三模型 Q8_0 实测 & `llama.cpp` 对标** | [bench_engine.cpp](..\benchmarks\bench_engine.cpp) | P 核 `t=4` (`p=128,n=64`)：`0.5B` **`52.69 tok/s`**（峰值 `54.48`）、`Llama-3.2-1B` **`25.02 tok/s`**、`1.5B` **`20.07 tok/s`**（稳守 `27–32.5 GB/s` DDR5 带宽墙）；同机对比 `llama.cpp b13418`（同绑 P 核）：单线程 **`1.23x`**、`t=4, B=1` **`1.15x`**、**`t=4, B=8` `169.38 vs 181.49 tok/s` (`93.3%`)**、**`t=12, B=8` `217.56 vs 281.55 tok/s` (`77.3%`, `5.02x` 扩缩)** |
-| **Batched GEMM + 连续批处理** | [verify_phase6.py](..\tools\verify_phase6.py) | `N=10` 异构并发（含 4 次抢占重算 + 6 次 CoW）**FP32/Q8_0 均 `10/10` 逐 token 一致**；Batched Decode 激活满血频率下 **`B=8` 达 `238.00 tok/s`（`4.70x` vs 串行 GEMV）**（后台 EcoQoS 降频下 `B=16` `71.38 tok/s` / `2.78x`）；混合请求下 Continuous Batching 相比同走 Batched GEMM 的 Static Batching 总步数 **`120 → 65` 步**、吞吐提升 **`1.48x~2.51x`**、平均 TTFT 降低 **`1.45x~3.34x`** |
-| **Paged KV 并发容量 & CoW 前缀共享** | [paged_kv_cache.cpp](..\src\kv_cache\paged_kv_cache.cpp) | 固定 `64 MB` KV 预算池（`170 blocks`）：对比 `max_seq_len=2048` 连续预分配（最多 `1` 并发），Paged KV 稳定并发 **`16` 条请求（`16.0x` 容量）**且物理利用率 `<= 1.0`；`180`-token 共享 System Prompt × 8 查询：峰值物理块从 `104` 降至 `28`（**净省 `76` 块 / `73.08%` 峰值 KV 内存**，复用 `88` 个子序列前缀块引用 + `8` 次尾块 CoW），平均 TTFT 从 `4,615.95 ms` 降至 `456.37 ms`（**`10.11x` 加速**） |
+| **跨家族 HuggingFace 逐层对齐** | [compare_golden.py](../tools/compare_golden.py) | `Qwen2.5-0.5B` 最大 L2 误差 **`6.083e-6`** (`32/32`)；`Qwen2.5-1.5B` **`3.239e-5`** (`32/32`)；**`Llama-3.2-1B`（`rope_type=llama3`）`2.135e-6` (`32/32`)** |
+| **纯 C++20 双家族 BPE 分词器** | [tokenizer_cases.py](../tools/tokenizer_cases.py) | 零依赖手写（无 `std::regex`），支持 `QWEN2`（NFC + `\p{N}`）与 `LLAMA3`（无 NFC + `\p{N}{1,3}` + 动态 EOS）；`Qwen2.5-0.5B` **`1,758/1,758`**、`Qwen2.5-1.5B` **`1,250/1,250`**、**`Llama-3.2-1B` `1,290/1,290`（100.0% 零误差）** |
+| **离线 `Q8_0` / `Q4_0` 与 CRC32** | [export_hf.py](../tools/export_hf.py) + [eval_ppl.py](../tools/eval_ppl.py) | Slicing-by-8 CRC32（`14.2 GB` 实盘 **`14.1x`** 提速）：`Q8_0` 压缩 **`3.55x`**（`0.5B/1B/1.5B` PPL 差 `0.81% / 0.19% / 1.11%`）；`Q4_0` W4A8 主体 **`7.11x`**（`0.5B` `338.28 MB` / `21.38%`, `1.5B` `953.78 MB` / `8.88%`，优于 `llama.cpp` 有符号尺度 `19.18%`） |
+| **全链路零堆分配铁证** | [test_all.cpp](../tests/test_all.cpp) | 重载全局 `::operator new` / `new[]`（`nm -C` 核实 `_Znwy` 实绑定），**`20/20` 单测全过**（`-Werror` 0 警告）：单序列 `64` 步、`B=4` 批处理 `32` 步（`FP32/Q8_0/Q4_0` + `FP32/FP16 KV`）与 `200` 次 `ThreadPool` 分发均严格 **`0` 次堆分配** |
+| **`v2.0` P 核性能 & `llama.cpp` 对标** | [bench_phase11.cpp](../benchmarks/bench_phase11.cpp) | `0.5B Q8_0`（Spin Pool + CPUID AVX-VNNI）：`t=1` **`31.32 vs 26.08 tok/s` (`1.20x`)**、`t=4` **`68.91 (AVX2) / 68.18 (VNNI) vs 74.10 tok/s` (`92.0%–93.0%`)**、`t=8` `61.64 vs 84.62`；`Q4_0 t=4`：`0.5B` **`89.85 tok/s`**（`1.21x` vs `llama.cpp` Q8_0），`1.5B` **`34.07 tok/s`**（`1.51x` vs Q8_0） |
+| **Batched GEMM + 连续批处理** | [verify_phase6.py](../tools/verify_phase6.py) | `N=10` 异构并发（含 4 次抢占重算 + 6 次 CoW）**FP32/Q8_0 均 `10/10` 逐 token 一致**；`B=8` Batched Decode 达 **`238.00 tok/s`（`4.70x`）**；同口径对比 Static Batching 吞吐 **`1.48x~2.51x`**、TTFT 降 **`1.45x~3.34x`**；Chunked Prefill (`128`) 将长 Prompt 插入 P99 ITL 降低 **`3.19x`**（max **`4.28x`**） |
+| **Online Softmax + `FP16` KV + APC** | [bench_phase10.cpp](../benchmarks/bench_phase10.cpp) | `64 MB` KV 预算：`FP32 KV` **`17`** 并发 → **`FP16 KV` `34` 并发（`34.0x` vs 连续预分配）**；自动 Block-Hash APC（Knuth-R + O(1) LRU）命中 **`64.00%`**、TTFT **`1.54x`**；手动前缀共享净省 **`73.08%`** 峰值 KV 物理块（`104→28`）、TTFT **`10.11x`** |
 
 ---
 
@@ -24,31 +35,31 @@
 
 ### 版本 A：AI Infra / 大模型推理引擎岗专项版
 
-**mini-infer：零依赖 C++20 大模型推理引擎**（个人独立研发 · 开源作品）
-- **模型格式与跨家族精确对齐**：自研向后兼容的 `.minf v2` 零拷贝 `mmap` 权重格式（64B 对齐目录 + CRC32 + `tie_word_embeddings` + 可选扩展标志位）与纯 C++20 双家族 BPE 分词器（支持 `Qwen2` NFC/`\p{N}` 与 `Llama-3` 无 NFC/`\p{N}{1,3}`/动态 EOS，总计 **4,298** 条用例 **100% 零误差**）；在 **`Qwen2.5-0.5B/1.5B` 与 `Llama-3.2-1B-Instruct`**（含 Llama-3 分段频率 RoPE Scaling）上逐层误差 **`2.14e-6 ~ 3.24e-5`**、Greedy **`32/32` 全一致**，并配置 Linux/Win64 双平台 GitHub Actions CI。
-- **量化 SIMD 内核与零堆分配执行期**：实现 `Q8_0` 分组对称量化（压缩 **`3.55x`**，`Llama-3.2-1B` / `Qwen2.5-0.5B/1.5B` PPL 相对差 **`0.19% / 0.79% / 1.01%`**）与 AVX2/FMA `_mm256_maddubs_epi16` 整数点积核（严格钳位 `[-127, 127]` 防 `int16` 溢出）、`nb` 外层 L1 复用分块及融合 QKV / Gate+Up+SwiGLU 算子；基于 `ArenaScope` + 最小堆 Top-K `Sampler`，经全局 `::operator new` 钩子实测 **64 步连续 Decode 严格 `0` 次堆分配**。
-- **算力与 `llama.cpp` 同机 P 核对标**：在 Intel i5-13500HX 上 `Q8_0` 单序列 Decode 达 **`54.48 tok/s`**（`0.5B`，较 Naive FP32 **`20.22x`**）、`25.02 tok/s`（`Llama-3.2-1B`）、`20.07 tok/s`（`1.5B`）；同绑 P 核对比官方 `llama.cpp (b13418, AVX-VNNI)`：**单线程反超 `1.23x`**、**`t=4 B=1` 反超 `1.15x`**、**`t=4 B=8` 达 `93.3%`（`169.38 vs 181.49 tok/s`）**、**`t=12 B=8` 达 `77.3%`（`217.56 vs 281.55 tok/s`，`5.02x` 扩缩）**。
-- **PagedAttention 与 Continuous Batching 服务层**：实现 6 维物理块池 KV Cache（`block_size=16`）、`fork_sequence` 引用计数前缀共享与尾块 Copy-on-Write，结合迭代级调度与 `forward_batch_decode` 单步权重复用 GEMM：`N=10` 异构并发（含 CoW 与抢占重算）输出 **100% 逐 token 一致**；`B=8` Batched Decode 吞吐达 **`238.00 tok/s`（`4.70x`）**；混合请求相对静态批处理吞吐提升 **`1.48x~2.51x`**、平均 TTFT 降低 **`1.45x~3.34x`**；固定 `64 MB` KV 池并发容量提升 **`16.0x`**，`180`-token 共享前缀净节省 **`73.08%`** 峰值 KV 显存（`76/104` 块）并加速 TTFT **`10.11x`**。
+**mini-infer：零依赖 C++20 跨家族大模型推理引擎（`v2.0.0`）**（个人独立研发 · 开源作品）
+- **跨家族模型对齐与 `.minf v2` 存储基建**：自研向后兼容的 `.minf v2` 零拷贝 `mmap` 格式（64B 头 + 128B 目录 + `constexpr` Slicing-by-8 CRC32，14.2 GB 实盘校验提速 **`14.1x`**）与纯 C++20 双家族 BPE 分词器（无 `std::regex`，支持 `Qwen2` NFC/`\p{N}` 与 `Llama-3` 无 NFC/`\p{N}{1,3}`/动态 EOS，**`4,298`** 条门禁 + **`1,142`** 条盲测 **100% 零误差**）；对齐 `Qwen2.5-0.5B/1.5B` 与 `Llama-3.2-1B`（含分段频率 RoPE）误差 **`2.14e-6~3.24e-5`**、`32/32` 全一致，配置 Linux/Win64 双平台 `-Werror` CI。
+- **自旋线程池、CPUID `AVX-VNNI` 与 `Q4_0` W4A8 量化内核**：编写零堆分配 C++20 混合自旋 `ThreadPool`（替代 OpenMP 屏障，`0.5B Q8_0 t=4` Decode 由 `52.69` 跃升至 **`68.91 tok/s`，`+30.8%`**）；运行时 CPUID 动态分发 **`AVX-VNNI`（`w+128` 寄存器偏移恒等式，消除 `w_group_sums` 额外 DRAM 流量与 4 条预取流，Prefill `+4%~+13%`）**；落地离线 **`Q4_0` W4A8**（主体 `7.11x`，分半 nibble 打包 + `sum(q_w*q_x)-8*sum(q_x)`），**`0.5B` `338.28 MB` 达 `89.85 tok/s`（`1.21x` vs `llama.cpp` Q8_0）**、**`1.5B` `953.78 MB` 达 `34.07 tok/s`（`1.51x` vs Q8_0，PPL 差 `8.88%` 优于有符号 `max/-8` 的 `19.18%`）**；同绑 P 核对比 `llama.cpp b13418`（Q8_0）：**`t=1` `1.20x`、`t=4` `92.0%–93.0%`、`t=4 B=8` `93.3%`**。
+- **Online Softmax、`FP16` KV 与自动 Block-Hash 前缀缓存**：实现单遍 **Online Softmax**（`Arena` scores **`0` 字节**）与 F16C **`FP16` KV Cache**（`64 MB` 并发 **`17 -> 34` 条 / `34.0x` vs 连续预分配**，`32/32` Greedy 一致）；基于 64-bit 链式哈希 + **Knuth Algorithm R 无墓碑开放寻址表** + 侵入式 O(1) LRU 实现 **自动前缀缓存（APC）**（`64.00%` 命中率、`1.54x` TTFT 加速，严守 `used+free+evictable==total`）；手动共享前缀净省 **`73.08%`** 峰值 KV 物理块、TTFT 加速 **`10.11x`**。
+- **连续批处理、Chunked Prefill 与全链路零堆分配铁证**：实现 `forward_batch_decode`（`B=8` **`238.00 tok/s` / `4.70x`**，连续批处理较同口径静态批处理吞吐 **`1.48x~2.51x`**、TTFT 降 **`1.45x~3.34x`**）与调度级 **Chunked Prefill (`128`)**（长 Prompt 插入 **P99 ITL 降 `3.19x` / max `4.28x`**，根治常驻前缀与 Hold-and-Wait 死锁 D1）+ Per-Request 独立 RNG；经全局 `::operator new` 钩子（`nm -C` 验证）实测单序列 64 步与批处理 `B=4` 32 步（含 `Q4_0+FP16 KV`）均严格 **`0` 次堆分配**（`20/20` 单测全过）。
 
 ### 版本 B：C++ 高性能系统 / 基础架构通用版
 
-**mini-infer：现代 C++20 高性能张量计算与并发内存调度系统**
-- **系统级内存管理与零开销抽象**：基于 Win32 `CreateFileMapping` / POSIX `mmap` 与 64B 缓存行对齐实现零拷贝二进制加载器（`.minf v2` CRC32 校验）；设计单调线性池 `ArenaAllocator` + RAII 哨兵 `ArenaScope` 与分块流水线，将 32K 上下文工作区峰值锁死在 **`~14.9 MB`**，并通过重载全局 `::operator new / new[]` 实测证明热路径循环 **`0` 次堆分配**。
-- **SIMD 微架构与缓存局部性调优**：基于 AVX2/FMA 指令集与 OpenMP 编写矩阵乘除核，通过 `4×M` 寄存器分块与 `nb` 外层 `kTileN=16` L1 复用分块解决跨核 64B 缓存行伪共享及多遍 DRAM 重读（长序列 Prefill 耗时降低 **`2.45x`**，`B=8` 并发吞吐由串行循环提升至 **`4.70x`** / **`238.00 tok/s`**）；针对 Intel 大小核（6P+8E）开展线程扩展扫描与屏障合并（每层 OpenMP 同步由 7 次减至 4 次）。
-- **页式内存池与 Copy-on-Write 并发调度**：设计基于固定物理块（页表映射 + 引用计数 + CoW 尾块隔离）的资源管理器，实现迭代级抢占调度器与物理槽位去重守恒监控（利用率严格 `<= 1.0`）；在 `64 MB` 固定内存池下支持 **`16.0x`** 并发密度，零拷贝前缀分叉净节省 **`73.08%`** 峰值 KV 空间、首字延迟降低 **`10.11x`**，抢占/CoW 全并发在 `Qwen2.5-0.5B/1.5B` 与 `Llama-3.2-1B` 三款模型上均通过 **`N=10` 连续批处理 `10/10` 逐 token 一致性验证**且 **`0` 物理块泄漏**。
-- **零外部依赖跨家族工程基建**：手写 UTF-8 状态机、UAX #15 NFC 规范化与最小堆双家族 BPE 分词器（零 `std::regex` / 第三方库，覆盖 `Qwen2` 与 `Llama-3` 三款模型共 **`4,298`** 条门禁用例 + **`1,142`** 条独立对抗盲测、累计 **`5,440` 条 100% 零误差**），搭建 Linux/Win64 双平台 GitHub Actions `-Werror` CI、CMake/Ninja 零警告构建及 `audit.ps1` 自动化门禁回归体系。
+**mini-infer：现代 C++20 高性能张量计算与并发内存调度系统（`v2.0.0`）**
+- **系统级内存、无锁线程调度与零堆分配保证**：基于 `mmap` 与 64B 对齐实现 `.minf v2` 零拷贝加载器（`constexpr` Slicing-by-8 CRC32 校验 14.2 GB 提速 **`14.1x`**）；设计单调池 `ArenaAllocator` + `ArenaScope` 与 **C++20 零分配混合自旋 `ThreadPool`**（函数指针 trampoline + `400×_mm_pause()` 短自旋 + `seq_cst` CV 休眠，吞吐较 OpenMP **`+30.8%`**），通过全局 `::operator new/new[]` 实测单序列 64 步、批处理 32 步与 200 次线程池分发均 **`0` 次堆分配**。
+- **SIMD 微架构、缓存局部性与动态指令分发**：基于 AVX2/FMA/F16C 与 **CPUID 运行时动态分发 `AVX-VNNI`**（杜绝全局 `-mavxvnni` 引发异构 CPU `SIGILL`），通过 `4×M` 寄存器分块、`nb` 外层 L1 复用与 **`w+128` 零额外 DRAM 流量恒等式** 根治跨核伪共享及 L1D 预取流溢出（Prefill 降耗 `2.45x`、`+4%~+13%` VNNI 增益，`B=8` 吞吐 **`4.70x`**），实现 `Q8_0` (`3.55x`) 与 `Q4_0` W4A8 (`7.11x` 主体) 量化加速 **`1.32x~1.51x`**。
+- **页式内存池、无墓碑哈希 LRU 与并发死锁根治**：实现字节化 `FP32/FP16` 页式块池（`64 MB` **`34.0x`** 并发密度）+ CoW 前缀共享（净省 **`73.08%`**）+ **Knuth Algorithm R 无墓碑哈希表 / 侵入式 O(1) LRU** 自动缓存（5,000 轮高压置换零泄漏）；实现带 **Hold-and-Wait 破除** 与超限快拒的迭代级抢占/Chunked Prefill 调度器（**P99 ITL 降 `3.19x`**），三模型 `N=10` 抢占/CoW 并发 **`10/10` 逐 token 一致**。
+- **零外部依赖工程基建与跨平台 CI**：手写 UTF-8 状态机、UAX #15 NFC 与最小堆双家族 BPE（覆盖三模型 **`4,298`** 条门禁 + **`1,142`** 条独立盲测 **100% 零误差**），搭建 Linux/Win64 GitHub Actions `-Werror` CI 与 `audit.ps1` 自动化红线门禁（含本机盘符 URI 扫描）。
 
 ### 版本 C：一页纸简历精炼 4 行版
 
-**mini-infer — C++20 高性能大模型推理引擎（`Qwen2.5-0.5B/1.5B` + `Llama-3.2-1B` · 零依赖）**
-- 使用 **C++20 + AVX2/FMA + OpenMP** 从零实现跨家族 LLM 推理引擎：向后兼容 `.minf v2` `mmap` 零拷贝格式与双家族 BPE 分词器（HF 对齐 **`1,758+1,250+1,290`** 用例零误差），三模型逐层误差 **`2.14e-6~3.24e-5`**、`32/32` Greedy 全一致，内置双平台 GitHub Actions CI。
-- 设计 `Q8_0` SIMD 点积核（压缩 **`3.55x`**，PPL 差 **`0.19%~1.01%`**）与 L1 分块融合算子，**`ArenaScope` + 最小堆采样**经全局 `operator new` 实测 **64 步 Decode 严格 `0` 堆分配**；`0.5B/1B/1.5B` Decode 达 **`52.69/25.02/20.07 tok/s`**，同绑 P 核对比 `llama.cpp` **`t=4 B=8` 达 `93.3%`**、**`t=12 B=8` 达 `77.3%` (`5.02x` 扩缩)**。
-- 实现 **PagedAttention（页表 + 引用计数 + 尾块 CoW）**、`forward_batch_decode` 与迭代级 **Continuous Batching** 调度：`N=10` 并发抢占/CoW **100% 逐 token 一致**，`B=8` 吞吐达 **`238.00 tok/s`（`4.70x`）**，相对 Batched Static 吞吐 **`1.48x~2.51x`**、TTFT 降 **`1.45x~3.34x`**。
-- 在 `64 MB` 固定 KV 池下并发容量提升 **`16.0x`**（物理利用率守恒 `<= 1.0`）；`180`-token 共享 System Prompt 净节省 **`73.08%`** 峰值 KV 物理块（`104→28`），平均 TTFT 加速 **`10.11x`**。
+**mini-infer `v2.0` — 零依赖 C++20 大模型推理引擎（`Qwen2.5-0.5B/1.5B` + `Llama-3.2-1B`）**
+- 使用 **C++20 + 自旋 `ThreadPool` + CPUID `AVX-VNNI` / AVX2 / F16C** 从零实现跨家族推理引擎：`.minf v2` 零拷贝格式（Slicing-by-8 CRC32 提速 **`14.1x`**）与双家族 BPE（**`4,298`** 门禁 + **`1,142`** 盲测 100% 零误差），三模型误差 **`2.14e-6~3.24e-5`**、`32/32` 全一致，双平台 `-Werror` CI。
+- 落地 `Q8_0`（`w+128` 零额外 DRAM 流量 VNNI，Prefill **`+13%`**）与离线 **`Q4_0` W4A8**（主体 **`7.11x`**，**`0.5B` `89.85 tok/s` / `1.21x` vs `llama.cpp` Q8_0**，**`1.5B` `954 MB` / `34.07 tok/s` / `1.51x` vs Q8_0**）；`ThreadPool` 较 OpenMP **`+30.8%`**，P 核 `Q8_0` 对标 `llama.cpp b13418` **`t=1` `1.20x`、`t=4` `93.0%`**。
+- 实现单遍 **Online Softmax**（`0 B` scores）+ **F16C `FP16` KV**（`64 MB` **`34.0x`** 并发）+ **64-bit Block-Hash APC**（Knuth-R 无墓碑哈希 + O(1) LRU，**`64%` 命中 / `1.54x` TTFT**）+ 手动前缀共享净省 **`73.08%`** 峰值 KV / **`10.11x`** TTFT。
+- 实现 **`forward_batch_decode`（`B=8` `238 tok/s` / `4.70x`）**、连续批处理（吞吐 **`1.48x~2.51x`**）与 **Chunked Prefill（P99 ITL 降 `3.19x` + 根治 D1 死锁）**；全局 `operator new` 实测单序列 64 步与 `B=4` 批处理 32 步均 **`0` 堆分配**（`20/20` 单测全过）。
 
 ---
 
-## 三、15 道深水区面试追问与满分回答（融入真实排障实战）
+## 三、20 道深水区面试追问与满分回答（融入真实排障实战）
 
 ### 1. MinGW Win64 ABI 栈对齐与 AVX2 `vmovaps` 崩溃
 - **Q**：在 Windows 上用 MinGW GCC 编译 AVX2 代码时遇到过什么底层 ABI 坑？怎么解决的？
@@ -110,4 +121,26 @@
 
 ### 15. 如何确保性能测试“不自嗨”（冷缓存纪律与量化 PPL 门禁）？
 - **Q**：做算子微基准和量化模型评测时容易踩什么虚假指标陷阱？你是怎么防呆的？
-- **A**：常见两个陷阱：① **热缓存假象**：单个小矩阵（比如 6 MB）连续循环几百次全驻留在 CPU L3（24 MB）里，测出的“几十上百 GB/s”其实是 L3 带宽而非真实内存带宽；为此我们的 GEMV 微基准使用 **24 组 `2048×2048` 旋转权重池（FP32 384 MB / Q8_0 108 MB > 4× L3）**，端到端压测更直接在真实 530 MB~1.88 GB 权重上运行；② **合成权重 / 伪量化质量**：[audit.ps1](..\scripts\audit.ps1) 自动扫描禁止基准使用合成权重，并用 [eval_ppl.py](..\tools\eval_ppl.py) 卡死 `Q8_0` 与 `FP32` 真实文本 Teacher-Forced 困惑度相对误差 **`< 1%`（实测 `0.7893%`）**。
+- **A**：常见两个陷阱：① **热缓存假象**：单个小矩阵（比如 6 MB）连续循环几百次全驻留在 CPU L3（24 MB）里，测出的“几十上百 GB/s”其实是 L3 带宽而非真实内存带宽；为此我们的 GEMV 微基准使用 **24 组 `2048×2048` 旋转权重池（FP32 384 MB / Q8_0 108 MB > 4× L3）**，端到端压测更直接在真实 530 MB~1.88 GB 权重上运行；② **合成权重 / 伪量化质量**：[audit.ps1](../scripts/audit.ps1) 自动扫描禁止基准使用合成权重，并用 [eval_ppl.py](../tools/eval_ppl.py) 卡死 `Q8_0` 与 `FP32` 真实文本 Teacher-Forced 困惑度相对误差 **`< 1%`（实测 `0.7893%`）**。
+
+### 16. 单遍 Online Softmax + F16C `FP16` KV 为什么比两遍 Softmax 更省内存？怎么保证数值稳定？
+- **Q**：你在 `v2.0` 移除了 `scores` 数组并把 KV Cache 改成 `FP16`，怎么防止在线 `exp()` 上溢或 `FP16` 精度崩塌？
+- **A**：两遍 Softmax 必须先物化 `[B, n_heads, seq_len]` 的分数数组（长上下文/大 Batch 吃掉巨量 Arena 空间并二次遍历 KV）。单遍 **Online Softmax** 仅在栈上维护标量最大值 `m`、指数和 `l` 及输出向量 `acc[head_dim]`：每次遇到更大内积 `s > m` 时立即用 `alpha = expf(m - s) <= 1` 等比缩放历史 `acc *= alpha`、`l = l * alpha + 1.0f`，使全部指数参数严格 `<= 0`，**绝不产生 `exp()` 上溢或 `NaN`**。F16C 路径下仅在存储时用 `_mm256_cvtps_ph` 压成 16-bit，计算时立即 `_mm256_cvtph_ps` 解压回 FP32 寄存器做点积与累加，实测非对齐 `head_dim=38`、6 倍异常内积跳变误差 `< 1e-5`，`64 MB` 并发上限从 **`17` 直接翻倍到 `34` 条（`34.0x` vs 定长预分配）**。
+
+### 17. Knuth Algorithm R 无墓碑开放寻址哈希表与自动前缀缓存（APC）边界
+- **Q**：你的自动 Block-Hash 前缀缓存为什么不用 `std::unordered_map` + `std::list`？删除缓存块时怎么避免堆分配和墓碑退化？
+- **A**：`std::unordered_map` 和 `std::list` 的节点插入/删除每次都会触发 `malloc/free`，直接破坏 **Batch 稳态 `0` 堆分配** 约束；普通开放寻址使用 Tombstone（墓碑）在高频 LRU 淘汰后会迅速污染探测链。我们采用**侵入式双向链表** + **扁平开放寻址表（Knuth Algorithm R 后移删除）**：删除槽位 `hole` 后沿探测链检查环形半开区间 `(hole, cur]`，把可前移的键原地搬回 `hole`（无墓碑、无分配），并在 Review 6 的 **5,000 轮随机搅动盲测**中全程零键丢失、严守 `used + free + evictable == total`。同时有个极易漏掉的边界：即使 prompt **100% 整块命中缓存**，`match_or_fork_prefix()` 也必须强制保留至少 **1 个末尾 token** 走前向计算，否则无法产出首步 `logits`。
+
+### 18. Review 6 抓出的 Chunked Prefill Hold-and-Wait 死锁（Bug D1）真实复盘
+- **Q**：跨步 Chunked Prefill 在紧缩 KV 池和常驻共享前缀同时开启时，遇到过什么并发死锁？
+- **A**：Review 6 用最小用例（`4` 块池 + `2` 块常驻共享前缀 + `chunk=16` + 1 条 `48`-tok 非匹配请求）精准复现了 **100,000 步死循环**：① 超限预检只比 `3 <= total_blocks(4)` 而没扣除常驻前缀独占的 `2` 块，准入时又只看首 chunk 的 `1` 块（`1 <= 2` 放行），吃光可用块推进到 `32/48` 后因 `running_` 为空抢占循环不触发而永久卡死；② `prefilling_` 允许同时挂入多条半成品请求，可能互相持有块构成 **Coffman Hold-and-Wait 死锁**。根治措施：**超限预检精确扣除 `pinned_blocks`** 超限即刻 fast-reject，且 **`waiting_` 仅在 `prefilling_.empty()` 时准入**（严格至多 1 条在途分块 Prefill，辅以 `running_.empty() && prefilling_.size() > 1` 回退兜底），配合单测回归彻底消除死锁。
+
+### 19. 手写 C++20 自旋线程池：启动竞态（`start_gen`）与 `w+128` 零流量 `AVX-VNNI` 踩坑实录
+- **Q**：把 OpenMP 换成自旋线程池以及接入 `AVX-VNNI` 时，遇到过哪些最隐蔽的性能或并发 Bug？
+- **A**：两个极具代表性的底层实战坑：
+  1. **世代号启动竞态（Hang）**：初版工作线程启动后在 `worker_loop` 内读取 `seen_gen = generation_.load()`，如果主线程在 OS 真正调度起子线程前就已经发布了第 1 批任务，子线程就会把第 1 批任务直接跳过造成主线程永久自旋等待。修复是在持锁创建线程的 `spawn_workers_locked()` 中捕获 `start_gen` 按值传入 `worker_loop`，并用 `400 × _mm_pause()` 短自旋 + `seq_cst` CV 休眠（零 `std::function` 分配），`0.5B Q8_0 t=4` Decode 直接从 `52.69` 飙升至 **`68.91 tok/s`（`+30.8%`）**。
+  2. **`x+128` vs `w+128` 的 L1 预取流翻车**：初版 `AVX-VNNI` 对激活做 `u_x = x + 128` 并预存 `int16_t w_group_sums`，虽然 `t=1` 快了，但 `t=4..12` Decode 反而比 AVX2 **慢了 12%**！定位发现 `w_group_sums` 增加了 **+6.25% DRAM 读流量** 并把 4 行展开的内存流数推高到 **12 条**，撑爆了 Raptor Lake 的 L1D 硬件预取器。改为对称恒等式 **寄存器内 `u_w = vw ^ 0x80`（1 周期 `vpxor`，0 额外权重字节）+ 减去 L1 常驻的 `x_group_sum[g] << 7`** 后，彻底消灭回归：Decode 与 AVX2 持平（±1%），Prefill 净赚 **`+4%~+13%`**！同时严格按函数 `__attribute__((target("avx2,fma,avxvnni")))` + `OSXSAVE/XGETBV/CPUID` 动态分发，杜绝云端 CI AMD EPYC 触发 `SIGILL`。
+
+### 20. 离线 `Q4_0` W4A8 为什么 `max(max/7, -min/8)` 比 `llama.cpp` 的 `max/-8` 精度高一倍？
+- **Q**：你在做 `Q4_0` 量化时对比过哪些 scale 方案？怎么在 AVX2 上无分支算 4-bit × 8-bit？
+- **A**：`Q4_0`（`group_size=32`, `18 B/group = 7.11x`）采用分半 nibble 打包 `byte[j] = q[j] | (q[j+16] << 4)`，`q ∈ [0, 15]` 天然非负；读出时 `and(0x0F)` + `srli(4)` + `set_m128i(hi, lo)` 即可按自然顺序 `0..31` 还原为 `uint8`，利用恒等式 $\sum (q_w - 8) q_x = \sum q_w q_x - 8 \sum q_x$（最大相邻乘积和 `15×127×2 = 3,810 < 32,767` 绝不溢出）零 `sign_epi8` 直接送入 `maddubs`/`dpbusd`。在 `Qwen2.5-1.5B-Instruct` 259-token 双语 PPL 实测中，我们做了一组对照消融：标准 `llama.cpp` 有符号尺度 `d = max / -8.0` 导致 PPL 飙升 **`+19.18%`**，而无截断区间尺度 **`d = max(max/7, -min/8)`** 将误差压至 **`+8.88%`**（精度损失直接减半，且在 `1.5B` 体积仅 `953.78 MB` 下实现 **`34.07 tok/s` / `1.51x`** 提速与流畅中英代码多轮对话）；我们也如实记录了 `0.5B` 小模型对 4-bit 更敏感（`+21.38%`），推荐 `0.5B` 质量优先选 `Q8_0`、速度优先选 `Q4_0`（`89.85 tok/s`）。

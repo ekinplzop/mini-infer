@@ -1,6 +1,7 @@
 #include "mini_infer/llama_model.h"
 #include "mini_infer/paged_kv_cache.h"
 #include "mini_infer/sampler.h"
+#include "mini_infer/thread_pool.h"
 
 #include <chrono>
 #include <cmath>
@@ -42,7 +43,7 @@ void print_usage() {
               << "  --system <text>       System prompt for --chat mode\n"
               << "  --prompt <text>       Input prompt string\n"
               << "  --tokens <ids>        Comma-separated token IDs (e.g. 1,2,3,4)\n"
-              << "  --backend <mode>      naive | avx2 | int8 (default: avx2)\n"
+              << "  --backend <mode>      naive | avx2 | int8 | q4 (default: avx2)\n"
               << "  --kv-dtype <type>     fp32 | fp16 (default: fp32)\n"
               << "  --threads <N>         OpenMP thread count (default: runtime default)\n"
               << "  --eval-ppl <toks.bin> Compute teacher-forced PPL on binary token IDs\n"
@@ -454,6 +455,8 @@ int main(int argc, char** argv) {
         backend = BackendType::AVX2_FP32;
     } else if (backend_str == "int8") {
         backend = BackendType::AVX2_INT8;
+    } else if (backend_str == "q4" || backend_str == "q4_0") {
+        backend = BackendType::AVX2_Q4;
     } else {
         std::cerr << "Unknown backend: " << backend_str << "\n";
         return 1;
@@ -470,11 +473,16 @@ int main(int argc, char** argv) {
     }
 
     if (num_threads > 0) {
-        omp_set_num_threads(num_threads);
+        mini_infer::set_num_threads(num_threads);
     }
 
     const bool need_int8 = (backend == BackendType::AVX2_INT8) && !has_tokenize && !has_tokenize_batch;
     auto model = LlamaModel::load_from_minf(model_path, backend, need_int8);
+    if (model->is_q4_only()) {
+        backend = BackendType::AVX2_Q4;
+    } else if (model->is_q8_only()) {
+        backend = BackendType::AVX2_INT8;
+    }
 
     if (!ppl_path.empty()) {
         return run_eval_ppl(*model, ppl_path, kv_dtype);
@@ -538,6 +546,9 @@ int main(int argc, char** argv) {
     std::cout << "[mini-infer] FP32 weights: " << (model->weight_fp32_bytes() / 1024.0) << " KB";
     if (model->has_int8_weights()) {
         std::cout << " | INT8 Q8_0 weights: " << (model->weight_int8_bytes() / 1024.0) << " KB";
+    }
+    if (model->has_q4_weights()) {
+        std::cout << " | Q4_0 weights: " << (model->weight_q4_bytes() / 1024.0) << " KB";
     }
     std::cout << "\n";
 

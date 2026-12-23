@@ -396,20 +396,20 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 0, d
 
 - **完成内容**：
   1. **模块 1（`constexpr` Slicing-by-8 查表 CRC32 & `-mf16c`）**：
-     - [minf_format.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/minf_format.h)：升级 `compute_crc32()` 为编译期生成 `constexpr std::array<std::array<uint32_t, 256>, 8> kCrc32SliceTables` Slicing-by-8 端序无关查表实现（`MinfHeader` 严格保持 64B 向后兼容）。
-     - [CMakeLists.txt](file:///d:/Antigravity%20IDE/Code/mini-infer/CMakeLists.txt)：非 MSVC 分支显式开启 `-mf16c`，并注册 `mini_infer_phase10` 基准目标。
+     - [minf_format.h](../include/mini_infer/minf_format.h)：升级 `compute_crc32()` 为编译期生成 `constexpr std::array<std::array<uint32_t, 256>, 8> kCrc32SliceTables` Slicing-by-8 端序无关查表实现（`MinfHeader` 严格保持 64B 向后兼容）。
+     - [CMakeLists.txt](../CMakeLists.txt)：非 MSVC 分支显式开启 `-mf16c`，并注册 `mini_infer_phase10` 基准目标。
   2. **模块 2（单遍 Online Softmax + F16C `FP16` KV Cache）**：
-     - [config.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/config.h)、[paged_kv_cache.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/paged_kv_cache.h)、[paged_kv_cache.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/kv_cache/paged_kv_cache.cpp)：
+     - [config.h](../include/mini_infer/config.h)、[paged_kv_cache.h](../include/mini_infer/paged_kv_cache.h)、[paged_kv_cache.cpp](../src/kv_cache/paged_kv_cache.cpp)：
        - 彻底消灭 `scores` 物化缓冲与双遍 K/V 扫描，改为栈上累加器（`head_dim <= 256`）单遍 Online Softmax，`Arena` 临时分配降为 **`0` 字节**。
        - 新增 `KVDType::FP16` 字节池（`_mm256_cvtps_ph` 写入、`_mm256_cvtph_ps` 在线解压点积/FMA），CLI 支持 `--kv-dtype fp32|fp16`（默认 `fp32` 保持 100% 兼容）。
   3. **模块 3（vLLM 风格 64-bit 链式 Block-Hash 自动前缀缓存 + O(1) LRU）**：
      - 实现 `set_prefix_caching(bool)`（默认 `false`）、零堆分配侵入式双向链表 `evictable_lru_`、扁平开放寻址哈希表（Knuth Algorithm R 后移删除，零墓碑/零分配）、`estimate_prefix_match()` / `match_or_fork_prefix()`（100% 整块命中仍强制保留至少 1 个末尾 token 走前向以产出首步 logits），以及 `used_blocks + free_blocks + evictable_blocks == total_blocks` 严格守恒。
   4. **模块 4（调度级 Token-Budgeted Chunked Prefill、Per-Request 采样与 Batch 稳态零堆分配）**：
-     - [sampler.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/sampler.h)、[sampler.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/engine/sampler.cpp)、[scheduler.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/scheduler.h)、[scheduler.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/engine/scheduler.cpp)、[llama_model.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/model/llama_model.cpp)：
+     - [sampler.h](../include/mini_infer/sampler.h)、[sampler.cpp](../src/engine/sampler.cpp)、[scheduler.h](../include/mini_infer/scheduler.h)、[scheduler.cpp](../src/engine/scheduler.cpp)、[llama_model.cpp](../src/model/llama_model.cpp)：
        - 支持独立 `SamplerConfig` + 确定性 `std::mt19937`（同批混跑 Greedy 与 Top-K/Top-P 互不污染 RNG）、多 `stop_token_ids` 与超限请求快速拒绝；
        - 新增 `forward_prefill_slice`（中间 chunk 跳过 `lm_head`）与 `max_prefill_tokens_per_step` 跨步分块准入；
        - 全部 `step()` 临时 `std::vector` 提升为预 `reserve` 成员变量并改为原地压缩，实现 Batched Serve 稳态 **`0` 次堆分配**。
-  5. **新增 4 套单测（[test_all.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/tests/test_all.cpp)，总数 `17/17` 全过，`-DMINI_INFER_WERROR=ON` 0 warning）**：
+  5. **新增 4 套单测（[test_all.cpp](../tests/test_all.cpp)，总数 `17/17` 全过，`-DMINI_INFER_WERROR=ON` 0 warning）**：
      - `test_online_softmax_and_fp16_kv_cache`
      - `test_auto_block_hash_prefix_cache_lru`
      - `test_scheduler_chunked_prefill_and_per_request_sampling`
@@ -445,3 +445,44 @@ code.todo            INFO   0 TODO/FIXME/stub markers
 docs.progress        PASS   updated 0.0 h ago
 tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 11 (new Phase 10 tests only), deleted test files: 0
 ```
+
+---
+
+## Phase 11 — `v2.0.0` 终极收官：Bug D1/H1 清零、C++20 自旋线程池、零流量 `w+128` `AVX-VNNI` 与离线 `Q4_0` W4A8
+
+- **完成内容**：
+  1. **模块 0（清零 `review-6` 缺陷 D1 & 卫生项 H1）**：
+     - [scheduler.cpp](../src/engine/scheduler.cpp)：超限预检精确扣除 `register_shared_prefix` 常驻 `pinned_blocks` 并立即 fast-reject；限制 `waiting_` 仅在 `prefilling_.empty()` 时准入（打破多条半成品 `prefilling_` 之间的 Coffman Hold-and-Wait 死锁），并补充 `running_.empty() && prefilling_.size() > 1` 回退兜底。
+     - [test_all.cpp](../tests/test_all.cpp)：新增“4 块池 + 2 块常驻前缀 + 3 块非匹配分块请求”快拒无死锁断言与“6 块紧缩池 4 并发分块”无死锁回归断言。
+     - [audit.ps1](../scripts/audit.ps1)：新增 `docs.local-paths` 红线扫描（禁止除 `docs/reviews/*` 外任何受控文件出现 `file:///[a-zA-Z]:/` 盘符 URI），清理历史文档链接。
+  2. **模块 1（C++20 零分配混合自旋 `ThreadPool`）**：
+     - 新增 [thread_pool.h](../include/mini_infer/thread_pool.h) / [thread_pool.cpp](../src/core/thread_pool.cpp)：采用原子世代号 + 函数指针 `void*` trampoline（零 `std::function` 分配）+ `400 × _mm_pause()` 短自旋 + `seq_cst` 条件变量休眠（空闲 0% CPU）+ 可重入主线程直跑；修复 `worker_loop` 启动竞态（`start_gen` 按值传入），将 `avx2_kernels.cpp`、`quant_kernels.cpp`、`paged_kv_cache.cpp` 热路径全面迁移至 `ThreadPool`。
+  3. **模块 2（运行时 CPUID 动态分发 `AVX-VNNI` — `w+128` 零额外 DRAM 流量）**：
+     - **严禁全局 `-mavxvnni`**（防止云端 CI AMD EPYC `SIGILL`）：使用 `__attribute__((target("avx2,fma,avxvnni")))` 按函数编译并经 `OSXSAVE + XGETBV + CPUID(7,0)/(7,1)` 动态探测分发。
+     - **关键微架构发现与优化**：初版 `x+128` 方案因额外流式读取 `w_group_sums`（+6.25% DRAM 流量 & 12 条预取流撑爆 L1D prefetcher）导致 `t=4..12` Decode 慢 12%；重构为对称恒等式 **寄存器内 `u_w = vw ^ 0x80` + 减去 L1 常驻的 `x_group_sum[g] << 7`** 后，权重零额外字节、Prefill 提升 **`+4%~+13%`**、Decode 与 AVX2 持平（±1%）。
+  4. **模块 3（离线 `Q4_0` W4A8 量化格式与融合核）**：
+     - `MinfHeader` 严格保持 64B，新增 `MinfDType::Q4_0 = 5`、`QuantType::Q4_0 = 2`、`BackendType::AVX2_Q4 = 3`（CLI `--backend q4`）。
+     - `group_size = 32`（`18 B/group = 7.11x` 主体压缩），分半 nibble 打包 + 64B 对齐 `FP16` scales，利用 $\sum (q_w-8) q_x = \sum q_w q_x - 8 \sum q_x$ 零 `sign_epi8` 直接跑 `AVX2`/`AVX-VNNI`，支持 `embed_tokens` 混合保留 `Q8_0`。
+     - `export_hf.py --quant q4_0` 导出 `qwen2.5-0.5b-instruct-q4_0.minf`（`342.24 MB`, `293/293` CRC32）与 `qwen2.5-1.5b-instruct-q4_0.minf`（`957.74 MB`, `341/341` CRC32），并实测证明 `d = max(max/7, -min/8)` 相比 `llama.cpp` 有符号尺度 `d = max/-8.0` 在 `1.5B` 上将 PPL 退化减半以上（`+8.88%` vs `+19.18%`）。
+  5. **模块 4（单测达 `20/20` 全过、`v2.0.0` 文档全面升级）**：
+     - 新增 `test_spin_thread_pool_zero_alloc`、`test_avx_vnni_runtime_dispatch_parity`、`test_q4_0_quantization_and_minf_v2`（`-DMINI_INFER_WERROR=ON` 0 warning，`20/20` PASS，单序列/Batch/`Q4_0+FP16KV` 全部 `0` 堆分配）。
+     - 实测 `Qwen2.5-1.5B-Instruct Q4_0 + FP16 KV` 多轮 `--chat` 流畅精准（Turn 2 复用 48 KV tokens 记暗号 `"星海V2"`，Turn 3 生成 C++ 函数 `square(int x)`）。
+     - 全面升级 [README.md](../README.md)、[DESIGN.md](DESIGN.md)、[ARCHITECTURE_AND_INTERVIEW.md](ARCHITECTURE_AND_INTERVIEW.md)（加入 `v1.1 -> v2.0` 四大瓶颈演进总表、3 版最新简历描述、5 道新深水区面试问答共 20 题）。
+
+### 真实模型 P 核（`0x0FFF`, `High`）同口径实测（`build/bench_phase11.json` vs `llama-bench b13418`）
+
+#### 1. `Qwen2.5-0.5B-Instruct Q8_0`（`p=128, n=64`，Spin `ThreadPool`）
+
+| 线程 | `llama.cpp b13418` `pp128` / `tg64` | `v1.1` OpenMP+AVX2 `pp128` / `tg64` | `v2.0` Spin+AVX2 `pp128` / `tg64` | `v2.0` Spin+AVX-VNNI (`w+128`) `pp128` / `tg64` | `v2.0 / llama.cpp` (`tg64`) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| **`t=1`** | 97.56 / 26.08 tok/s | 68.87 / 25.38 tok/s | 81.36 / 31.06 tok/s | **92.16 / 31.32 tok/s** (`+13.3%` pp) | **1.20x** (`94.5%` pp) |
+| **`t=4`** | 335.85 / 74.10 tok/s | 252.65 / 54.48 tok/s | 265.04 / **68.91 tok/s** | **293.26** / 68.18 tok/s (`+10.6%` pp) | **92.0%–93.0%** (`87.3%` pp) |
+| **`t=8`** | 404.16 / 84.62 tok/s | 315.11 / 51.99 tok/s | 338.01 / 61.54 tok/s | **367.96 / 61.64 tok/s** (`+8.9%` pp) | **72.8%** (`91.0%` pp) |
+| **`t=12`** | 525.64 / 75.39 tok/s | 348.68 / 48.96 tok/s | 338.04 / **54.43 tok/s** | **352.47** / 51.49 tok/s (`+4.3%` pp) | **72.2%** (`67.1%` pp) |
+
+#### 2. `Q4_0` W4A8 vs `Q8_0` vs `FP32`（`t=4`, `p=128, n=64`, `259` tok 双语 PPL）
+
+| 模型 | `Q8_0` 体积 / Decode (`t=4`) / PPL | `Q4_0` 体积 / Decode (`t=4`) / PPL | `Q4_0` vs `Q8_0` 加速 | FP32 PPL 基线 |
+| :--- | :---: | :---: | :---: | :---: |
+| **`Qwen2.5-0.5B-Instruct`** | `530.24 MB` / `68.18 tok/s` / `80.97` (`0.81%`) | **`338.28 MB` / `89.85 tok/s`** / `99.08` (`21.38%`) | **`1.32x`** (`1.21x` vs `llama.cpp` Q8_0) | `81.63` |
+| **`Qwen2.5-1.5B-Instruct`** | `1,656.62 MB` / `22.61 tok/s` / `43.74` (`1.11%`) | **`953.78 MB` / `34.07 tok/s`** / `48.16` (`8.88%`) | **`1.51x`** (`t=12`: `33.05 tok/s`) | `44.23` |

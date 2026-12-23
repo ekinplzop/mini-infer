@@ -3,6 +3,7 @@
 #include "mini_infer/paged_kv_cache.h"
 #include "mini_infer/sampler.h"
 #include "mini_infer/scheduler.h"
+#include "mini_infer/thread_pool.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1681,6 +1682,62 @@ void test_scheduler_chunked_prefill_and_per_request_sampling() {
         CHECK_TRUE(prefill_steps >= 4, "160-token prompt with chunk=32 must span >= 4 prefill steps");
     }
 
+    // 5. Bug D1 regression: 4-block pool + 2-block pinned prefix + chunk=16 + 3-block non-matching request -> fast reject, no deadlock!
+    {
+        PagedKVCacheManager kv_d1(cfg, 4);
+        ContinuousBatchScheduler sched_d1(2, 16);
+        std::vector<int32_t> pinned(32, 7); // 2 full blocks
+        CHECK_TRUE(sched_d1.register_shared_prefix(pinned, *model, kv_d1, -1), "register_shared_prefix failed");
+        InferenceRequest non_match;
+        non_match.req_id = 42;
+        non_match.prompt_tokens.assign(48, 9); // 3 blocks > (4 - 2) usable blocks
+        non_match.max_new_tokens = 4;
+        const BatchRunMetrics m = sched_d1.run_all({non_match}, *model, kv_d1, greedy_sampler);
+        CHECK_TRUE(m.failed_requests == 1 && m.completed_requests == 0 && m.total_steps <= 2,
+                   "Bug D1: pinned-prefix oversized chunked request must fast-reject without deadlock");
+        sched_d1.clear_shared_prefix(kv_d1);
+        CHECK_TRUE(kv_d1.used_blocks() == 0, "Bug D1 cleanup leaked blocks");
+    }
+
+    // 6. Bug D1 regression: tight 6-block pool + chunk=16 + 4 concurrent requests -> zero Hold-and-Wait deadlock + exact greedy parity
+    {
+        std::vector<InferenceRequest> tight_reqs;
+        std::vector<std::vector<int32_t>> tight_ref(4);
+        for (int i = 0; i < 4; ++i) {
+            InferenceRequest r;
+            r.req_id = i + 1;
+            r.prompt_tokens.resize(36 + i * 4);
+            for (std::size_t j = 0; j < r.prompt_tokens.size(); ++j) {
+                r.prompt_tokens[j] = 1 + static_cast<int32_t>((j * 5 + i * 11) % 90);
+            }
+            r.max_new_tokens = 6;
+            tight_reqs.push_back(r);
+
+            PagedKVCacheManager kv_r(cfg, 16);
+            kv_r.allocate_sequence(1);
+            std::vector<float> logits(cfg.vocab_size);
+            CHECK_TRUE(model->forward_prefill(1, r.prompt_tokens, 0, kv_r, logits.data()), "tight ref prefill failed");
+            int32_t t = greedy_sampler.sample(logits.data(), cfg.vocab_size);
+            tight_ref[i].push_back(t);
+            for (int s = 1; s < r.max_new_tokens; ++s) {
+                CHECK_TRUE(model->forward_token(1, t, static_cast<int32_t>(r.prompt_tokens.size()) + s - 1, kv_r, logits.data()), "tight ref decode failed");
+                t = greedy_sampler.sample(logits.data(), cfg.vocab_size);
+                tight_ref[i].push_back(t);
+            }
+            kv_r.free_sequence(1);
+        }
+
+        PagedKVCacheManager kv_tight(cfg, 6);
+        ContinuousBatchScheduler sched_tight(4, 16);
+        const BatchRunMetrics mt = sched_tight.run_all(tight_reqs, *model, kv_tight, greedy_sampler);
+        CHECK_TRUE(mt.completed_requests == 4 && mt.failed_requests == 0, "tight chunked pool failed to complete all 4 reqs");
+        CHECK_TRUE(kv_tight.used_blocks() == 0, "tight chunked pool leaked blocks");
+        for (const auto& r : sched_tight.finished_requests()) {
+            CHECK_TRUE(r.generated_tokens == tight_ref[static_cast<std::size_t>(r.req_id - 1)],
+                       "tight chunked pool output diverged from serial greedy");
+        }
+    }
+
     std::cout << "  [PASS] test_scheduler_chunked_prefill_and_per_request_sampling\n";
 }
 
@@ -1754,6 +1811,296 @@ void test_batch_scheduler_zero_heap_alloc() {
     std::cout << "  [PASS] test_batch_scheduler_zero_heap_alloc (32 steps x B=4 x 2 modes = 0 heap allocs)\n";
 }
 
+void test_spin_thread_pool_zero_alloc() {
+    g_tests_run++;
+
+    ThreadPool pool(4);
+    constexpr int32_t kN = 1024;
+    std::vector<int32_t> hits(kN, 0);
+
+    // Warmup once
+    pool.parallel_for_1d(0, kN, 16, [&](int32_t b, int32_t e, int32_t) {
+        for (int32_t i = b; i < e; ++i) hits[i] = i;
+    });
+
+    g_heap_alloc_count.store(0, std::memory_order_release);
+    g_track_allocs.store(true, std::memory_order_release);
+    for (int32_t iter = 0; iter < 200; ++iter) {
+        pool.parallel_for_1d(0, kN, 16, [&](int32_t b, int32_t e, int32_t) {
+            for (int32_t i = b; i < e; ++i) {
+                hits[i] += 1;
+            }
+        });
+    }
+    // Nested call must execute inline without deadlock or heap allocation
+    int32_t nested_sum = 0;
+    pool.parallel_for_1d(0, 64, 8, [&](int32_t b, int32_t e, int32_t tid) {
+        if (tid == 0) {
+            pool.parallel_for_1d(b, e, 2, [&](int32_t nb, int32_t ne, int32_t) {
+                for (int32_t i = nb; i < ne; ++i) nested_sum += 1;
+            });
+        }
+    });
+    g_track_allocs.store(false, std::memory_order_release);
+    const std::size_t allocs = g_heap_alloc_count.load(std::memory_order_acquire);
+
+    CHECK_TRUE(allocs == 0, "ThreadPool dispatch allocated on heap: " + std::to_string(allocs));
+    for (int32_t i = 0; i < kN; ++i) {
+        if (hits[i] != i + 200) {
+            CHECK_TRUE(false, "ThreadPool element mismatch at index " + std::to_string(i));
+            break;
+        }
+    }
+    CHECK_TRUE(nested_sum > 0, "ThreadPool nested inline execution did not run");
+
+    std::cout << "  [PASS] test_spin_thread_pool_zero_alloc (200 dispatches x 4 threads = 0 heap allocs)\n";
+}
+
+void test_avx_vnni_runtime_dispatch_parity() {
+    g_tests_run++;
+
+    const bool has_vnni = cpu_supports_avx_vnni();
+    const bool prev_en = is_avx_vnni_enabled();
+
+    // 1. Exact integer group dot product parity across random signed values in [-127, 127]
+    std::mt19937 rng(11002);
+    std::uniform_int_distribution<int> idist(-127, 127);
+    for (int trial = 0; trial < 200; ++trial) {
+        alignas(32) int8_t w[32], x[32];
+        int32_t xsum = 0, ref = 0;
+        for (int i = 0; i < 32; ++i) {
+            w[i] = static_cast<int8_t>(idist(rng));
+            x[i] = static_cast<int8_t>(idist(rng));
+            xsum += static_cast<int32_t>(x[i]);
+            ref  += static_cast<int32_t>(w[i]) * static_cast<int32_t>(x[i]);
+        }
+        const int32_t d_avx2 = q8_group_dot_avx2(w, x);
+        const int32_t d_vnni = q8_group_dot_vnni(w, static_cast<int16_t>(xsum), x);
+        CHECK_TRUE(d_avx2 == ref, "q8_group_dot_avx2 != exact int32 reference");
+        CHECK_TRUE(d_vnni == ref, "q8_group_dot_vnni != exact int32 reference");
+    }
+
+    // 2. Compare Q8_0 and Q4_0 GEMV/GEMM/fused QKV/SwiGLU with VNNI off vs on
+    const int32_t M = 6, K = 160, N = 128, KV = 64, H = 192;
+    auto A  = random_vec(static_cast<std::size_t>(M) * K, 11010, 0.5f);
+    auto Wq = random_vec(static_cast<std::size_t>(N) * K, 11011, 0.2f);
+    auto Wk = random_vec(static_cast<std::size_t>(KV) * K, 11012, 0.2f);
+    auto Wv = random_vec(static_cast<std::size_t>(KV) * K, 11013, 0.2f);
+    auto Wg = random_vec(static_cast<std::size_t>(H) * K, 11014, 0.2f);
+    auto Wu = random_vec(static_cast<std::size_t>(H) * K, 11015, 0.2f);
+
+    auto q8_q = quantize_fp32_to_q8_0(Wq.data(), N, K);
+    auto q8_k = quantize_fp32_to_q8_0(Wk.data(), KV, K);
+    auto q8_v = quantize_fp32_to_q8_0(Wv.data(), KV, K);
+    auto q8_g = quantize_fp32_to_q8_0(Wg.data(), H, K);
+    auto q8_u = quantize_fp32_to_q8_0(Wu.data(), H, K);
+
+    auto q4_q = quantize_fp32_to_q4_0(Wq.data(), N, K);
+    auto q4_k = quantize_fp32_to_q4_0(Wk.data(), KV, K);
+    auto q4_v = quantize_fp32_to_q4_0(Wv.data(), KV, K);
+    auto q4_g = quantize_fp32_to_q4_0(Wg.data(), H, K);
+    auto q4_u = quantize_fp32_to_q4_0(Wu.data(), H, K);
+
+    std::vector<float> y8_a(N), y8_v(N), q8a(N), k8a(KV), v8a(KV), q8v(N), k8v(KV), v8v(KV);
+    std::vector<float> h8_a(H), h8_v(H), c8_a(static_cast<std::size_t>(M) * N), c8_v(static_cast<std::size_t>(M) * N);
+    std::vector<float> y4_a(N), y4_v(N), h4_a(H), h4_v(H), c4_a(static_cast<std::size_t>(M) * N), c4_v(static_cast<std::size_t>(M) * N);
+
+    set_avx_vnni_enabled(false);
+    gemv_q8_0_avx2(y8_a.data(), q8_q, A.data());
+    gemv_q8_0_qkv_avx2(q8a.data(), k8a.data(), v8a.data(), q8_q, q8_k, q8_v, nullptr, nullptr, nullptr, A.data());
+    gemv_q8_0_gate_up_swiglu_avx2(h8_a.data(), q8_g, q8_u, A.data());
+    gemm_q8_0_avx2(c8_a.data(), A.data(), q8_q, M);
+    gemv_q4_0_avx2(y4_a.data(), q4_q, A.data());
+    gemv_q4_0_gate_up_swiglu_avx2(h4_a.data(), q4_g, q4_u, A.data());
+    gemm_q4_0_avx2(c4_a.data(), A.data(), q4_q, M);
+
+    set_avx_vnni_enabled(true);
+    gemv_q8_0_avx2(y8_v.data(), q8_q, A.data());
+    gemv_q8_0_qkv_avx2(q8v.data(), k8v.data(), v8v.data(), q8_q, q8_k, q8_v, nullptr, nullptr, nullptr, A.data());
+    gemv_q8_0_gate_up_swiglu_avx2(h8_v.data(), q8_g, q8_u, A.data());
+    gemm_q8_0_avx2(c8_v.data(), A.data(), q8_q, M);
+    gemv_q4_0_avx2(y4_v.data(), q4_q, A.data());
+    gemv_q4_0_gate_up_swiglu_avx2(h4_v.data(), q4_g, q4_u, A.data());
+    gemm_q4_0_avx2(c4_v.data(), A.data(), q4_q, M);
+
+    set_avx_vnni_enabled(prev_en);
+
+    CHECK_TRUE(max_abs_diff(y8_a.data(), y8_v.data(), N) < 1e-4, "Q8 GEMV VNNI != AVX2");
+    CHECK_TRUE(max_abs_diff(q8a.data(), q8v.data(), N) < 1e-4 && max_abs_diff(k8a.data(), k8v.data(), KV) < 1e-4,
+               "Q8 fused QKV VNNI != AVX2");
+    CHECK_TRUE(max_abs_diff(h8_a.data(), h8_v.data(), H) < 1e-4, "Q8 fused SwiGLU VNNI != AVX2");
+    CHECK_TRUE(max_abs_diff(c8_a.data(), c8_v.data(), M * N) < 1e-4, "Q8 GEMM VNNI != AVX2");
+    CHECK_TRUE(max_abs_diff(y4_a.data(), y4_v.data(), N) < 1e-4, "Q4 GEMV VNNI != AVX2");
+    CHECK_TRUE(max_abs_diff(h4_a.data(), h4_v.data(), H) < 1e-4, "Q4 fused SwiGLU VNNI != AVX2");
+    CHECK_TRUE(max_abs_diff(c4_a.data(), c4_v.data(), M * N) < 1e-4, "Q4 GEMM VNNI != AVX2");
+
+    std::cout << "  [PASS] test_avx_vnni_runtime_dispatch_parity (hw_vnni=" << (has_vnni ? "YES" : "NO") << ")\n";
+}
+
+void test_q4_0_quantization_and_minf_v2() {
+    g_tests_run++;
+
+    // 1. Verify Q4_0 compression ratio (~7.11x), cosine similarity, and naive == AVX2/VNNI
+    const int32_t out_d = 128, in_d = 256;
+    auto W = random_vec(static_cast<std::size_t>(out_d) * in_d, 11101, 0.2f);
+    auto x = random_vec(in_d, 11102, 0.5f);
+    QuantStats st{};
+    QuantizedMatrixQ4 q4 = quantize_fp32_to_q4_0(W.data(), out_d, in_d, &st);
+    CHECK_TRUE(st.compression_ratio > 7.0 && st.compression_ratio < 7.2, "Q4_0 compression ratio unexpected");
+    CHECK_TRUE(st.cosine_sim > 0.985, "Q4_0 cosine similarity < 0.985");
+
+    std::vector<float> yn(out_d), ya(out_d);
+    gemv_q4_0_naive(yn.data(), q4, x.data());
+    gemv_q4_0_avx2(ya.data(), q4, x.data());
+    CHECK_TRUE(max_abs_diff(yn.data(), ya.data(), out_d) < 1e-4, "Q4_0 GEMV AVX2 != naive");
+
+    // 2. Round-trip offline Q4_0 .minf v2 (Q8_0 embed_tokens + Q4_0 Transformer layers) + inspect CRC32
+    const std::filesystem::path tmp_path = std::filesystem::temp_directory_path() / "mini_infer_test_q4_v2.minf";
+    const int32_t dim = 64, hidden = 128, n_layers = 2, n_heads = 4, n_kv_heads = 2, vocab = 64, max_seq = 128;
+    const int32_t kv_dim = n_kv_heads * (dim / n_heads);
+    auto align64 = [](uint64_t v) -> uint64_t { return (v + 63ull) & ~63ull; };
+
+    struct EntryBuild { std::string name; MinfDType dtype; std::vector<int64_t> shape; std::vector<uint8_t> bytes; };
+    std::vector<EntryBuild> items;
+    auto add_fp32 = [&](const std::string& name, std::vector<int64_t> shape, uint32_t seed, bool ones = false) {
+        std::size_t n = 1;
+        for (auto d : shape) n *= static_cast<std::size_t>(d);
+        std::vector<float> v = ones ? std::vector<float>(n, 1.0f) : random_vec(n, seed, 0.08f);
+        std::vector<uint8_t> raw(n * sizeof(float));
+        std::memcpy(raw.data(), v.data(), raw.size());
+        items.push_back({name, MinfDType::FP32, std::move(shape), std::move(raw)});
+    };
+    auto add_q8 = [&](const std::string& name, int32_t o, int32_t in, uint32_t seed) {
+        auto fp = random_vec(static_cast<std::size_t>(o) * in, seed, 0.08f);
+        QuantizedMatrixQ8 qm = quantize_fp32_to_q8_0(fp.data(), o, in);
+        const std::size_t qs_b = static_cast<std::size_t>(o) * qm.padded_in_dim;
+        const std::size_t sc_off = align64(qs_b);
+        const std::size_t sc_b = static_cast<std::size_t>(o) * qm.groups_per_row * sizeof(float);
+        std::vector<uint8_t> raw(sc_off + sc_b, 0);
+        std::memcpy(raw.data(), qm.qs.get(), qs_b);
+        std::memcpy(raw.data() + sc_off, qm.scales.get(), sc_b);
+        items.push_back({name, MinfDType::Q8_0, {o, in}, std::move(raw)});
+    };
+    auto add_q4 = [&](const std::string& name, int32_t o, int32_t in, uint32_t seed) {
+        auto fp = random_vec(static_cast<std::size_t>(o) * in, seed, 0.08f);
+        QuantizedMatrixQ4 qm = quantize_fp32_to_q4_0(fp.data(), o, in);
+        const std::size_t qs_b = static_cast<std::size_t>(o) * qm.row_qs_bytes();
+        const std::size_t sc_off = align64(qs_b);
+        const std::size_t sc_b = static_cast<std::size_t>(o) * qm.groups_per_row * sizeof(uint16_t);
+        std::vector<uint8_t> raw(sc_off + sc_b, 0);
+        std::memcpy(raw.data(), qm.qs.get(), qs_b);
+        std::memcpy(raw.data() + sc_off, qm.scales.get(), sc_b);
+        items.push_back({name, MinfDType::Q4_0, {o, in}, std::move(raw)});
+    };
+
+    add_q8("model.embed_tokens.weight", vocab, dim, 4001);
+    for (int32_t l = 0; l < n_layers; ++l) {
+        const std::string p = "model.layers." + std::to_string(l);
+        add_fp32(p + ".input_layernorm.weight", {dim}, 4010 + l * 20, true);
+        add_q4(p + ".self_attn.q_proj.weight", dim, dim, 4011 + l * 20);
+        add_q4(p + ".self_attn.k_proj.weight", kv_dim, dim, 4012 + l * 20);
+        add_q4(p + ".self_attn.v_proj.weight", kv_dim, dim, 4013 + l * 20);
+        add_q4(p + ".self_attn.o_proj.weight", dim, dim, 4014 + l * 20);
+        add_fp32(p + ".post_attention_layernorm.weight", {dim}, 4015 + l * 20, true);
+        add_q4(p + ".mlp.gate_proj.weight", hidden, dim, 4016 + l * 20);
+        add_q4(p + ".mlp.up_proj.weight", hidden, dim, 4017 + l * 20);
+        add_q4(p + ".mlp.down_proj.weight", dim, hidden, 4018 + l * 20);
+    }
+    add_fp32("model.norm.weight", {dim}, 4099, true);
+
+    uint64_t off = align64(sizeof(MinfHeader) + items.size() * sizeof(MinfTensorEntry));
+    std::vector<MinfTensorEntry> entries(items.size());
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        MinfTensorEntry e{};
+        std::strncpy(e.name, items[i].name.c_str(), sizeof(e.name) - 1);
+        e.dtype = static_cast<uint32_t>(items[i].dtype);
+        e.ndim = static_cast<uint32_t>(items[i].shape.size());
+        for (std::size_t d = 0; d < items[i].shape.size(); ++d) e.shape[d] = items[i].shape[d];
+        e.offset = off;
+        e.nbytes = items[i].bytes.size();
+        e.crc32 = compute_crc32(items[i].bytes.data(), items[i].bytes.size());
+        entries[i] = e;
+        off = align64(off + e.nbytes);
+    }
+    MinfHeader hdr{};
+    hdr.magic = kMinfMagic; hdr.version = kMinfVersionV2;
+    hdr.dim = dim; hdr.hidden_dim = hidden; hdr.n_layers = n_layers;
+    hdr.n_heads = n_heads; hdr.n_kv_heads = n_kv_heads; hdr.vocab_size = vocab;
+    hdr.max_seq_len = max_seq; hdr.rms_norm_eps = 1e-6f; hdr.rope_theta = 1000000.0f;
+    hdr.quant_mode = static_cast<uint32_t>(QuantType::Q4_0);
+    hdr.tie_word_embeddings = 1;
+    hdr.tensor_count = static_cast<uint32_t>(items.size());
+    {
+        std::ofstream out(tmp_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        out.write(reinterpret_cast<const char*>(entries.data()), entries.size() * sizeof(MinfTensorEntry));
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const uint64_t pos = static_cast<uint64_t>(out.tellp());
+            if (entries[i].offset > pos) {
+                std::vector<char> zeros(static_cast<std::size_t>(entries[i].offset - pos), 0);
+                out.write(zeros.data(), zeros.size());
+            }
+            out.write(reinterpret_cast<const char*>(items[i].bytes.data()), static_cast<std::streamsize>(items[i].bytes.size()));
+        }
+    }
+
+    CHECK_TRUE(LlamaModel::inspect_minf_v2(tmp_path.string()).all_valid, "Q4_0 .minf v2 inspect CRC32 failed");
+    {
+        auto model = LlamaModel::load_from_minf(tmp_path.string(), BackendType::AVX2_Q4, false);
+        CHECK_TRUE(model->is_q4_only(), "expected q4_only_ == true");
+
+        ModelConfig kv_cfg = model->config();
+        kv_cfg.kv_dtype = KVDType::FP16;
+        PagedKVCacheManager kv1(kv_cfg, 16), kv2(kv_cfg, 16);
+        kv1.allocate_sequence(0); kv2.allocate_sequence(0);
+        std::vector<int32_t> prompt = {1, 4, 7, 10, 13};
+        std::vector<float> lp(vocab), ls(vocab);
+        CHECK_TRUE(model->forward_prefill(0, prompt, 0, kv1, lp.data()), "Q4_0 prefill failed");
+        for (std::size_t i = 0; i < prompt.size(); ++i) {
+            CHECK_TRUE(model->forward_token(0, prompt[i], static_cast<int32_t>(i), kv2, ls.data()), "Q4_0 token failed");
+        }
+        CHECK_TRUE(max_abs_diff(lp.data(), ls.data(), vocab) < 1e-4, "Q4_0 prefill != token decode");
+
+        // Zero-alloc 64-step single decode under Q4_0 + FP16 KV + ThreadPool
+        Sampler samp(SamplerConfig{0.8f, 16, 0.9f, 77}, vocab);
+        int32_t tok = samp.sample(ls.data(), vocab);
+        g_heap_alloc_count.store(0, std::memory_order_release);
+        g_track_allocs.store(true, std::memory_order_release);
+        for (int s = 0; s < 64; ++s) {
+            model->forward_token(0, tok, static_cast<int32_t>(prompt.size()) + s, kv2, ls.data());
+            tok = samp.sample(ls.data(), vocab);
+        }
+        g_track_allocs.store(false, std::memory_order_release);
+        CHECK_TRUE(g_heap_alloc_count.load() == 0, "Q4_0 single decode had non-zero heap allocs");
+        kv1.free_sequence(0); kv2.free_sequence(0);
+
+        // Zero-alloc 32-step B=4 batch decode under Q4_0 + FP16 KV + ThreadPool
+        PagedKVCacheManager kvb(kv_cfg, 64);
+        kvb.set_prefix_caching(true);
+        ContinuousBatchScheduler sched(4, 0);
+        samp.reserve_workspace(vocab);
+        for (int b = 0; b < 4; ++b) {
+            InferenceRequest r;
+            r.req_id = b + 1;
+            r.prompt_tokens = {1 + b, 3 + b, 5 + b, 7 + b};
+            r.max_new_tokens = 40;
+            r.has_sampler_config = true;
+            r.sampler_config = (b % 2 == 0) ? SamplerConfig{0.0f, 0, 1.0f, 1} : SamplerConfig{0.8f, 16, 0.9f, static_cast<uint32_t>(50 + b)};
+            sched.submit(std::move(r));
+        }
+        sched.step(*model, kvb, samp);
+        sched.step(*model, kvb, samp);
+        g_heap_alloc_count.store(0, std::memory_order_release);
+        g_track_allocs.store(true, std::memory_order_release);
+        for (int s = 0; s < 32; ++s) sched.step(*model, kvb, samp);
+        g_track_allocs.store(false, std::memory_order_release);
+        CHECK_TRUE(g_heap_alloc_count.load() == 0, "Q4_0 batch decode had non-zero heap allocs");
+        while (sched.has_pending()) sched.step(*model, kvb, samp);
+    }
+    std::filesystem::remove(tmp_path);
+    std::cout << "  [PASS] test_q4_0_quantization_and_minf_v2\n";
+}
+
 } // namespace
 
 int main() {
@@ -1775,6 +2122,9 @@ int main() {
     test_auto_block_hash_prefix_cache_lru();
     test_scheduler_chunked_prefill_and_per_request_sampling();
     test_batch_scheduler_zero_heap_alloc();
+    test_spin_thread_pool_zero_alloc();
+    test_avx_vnni_runtime_dispatch_parity();
+    test_q4_0_quantization_and_minf_v2();
 
     std::cout << "\nSummary: " << (g_tests_run - g_tests_failed) << "/" << g_tests_run << " test suites passed.\n";
     return (g_tests_failed == 0) ? 0 : 1;
