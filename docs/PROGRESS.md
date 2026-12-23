@@ -44,9 +44,9 @@ docs.progress        PASS   updated 0.0 h ago
 ## Phase 2 — 权重格式 v2（张量目录 + QKV bias + RoPE 缓存）与转换器
 
 - **完成内容**：
-  1. 将 [minf_format.h](..\include\mini_infer\minf_format.h) 升级至 `.minf v2`：新增 128 字节 `MinfTensorEntry` 张量目录、64 字节对齐校验及 IEEE CRC32 校验。
-  2. 在 [llama_model.cpp](..\src\model\llama_model.cpp) 实现 v1/v2 双格式兼容加载、按张量名绑定、**`q_proj/k_proj/v_proj` bias** 前向注入（RoPE 之前）、`double` 精度预计算 RoPE `cos/sin` 缓存表（[kernels.h](..\include\mini_infer\kernels.h) `rope_apply_cached`），并支持 `--inspect` 与 `--dump`。
-  3. 升级 [export_hf.py](..\tools\export_hf.py) 支持 `bfloat16 -> float32` 转换、导出 `q/k/v bias` 与词表/merges/special_tokens 块及 JSON 清单。
+  1. 将 [minf_format.h](../include/mini_infer/minf_format.h) 升级至 `.minf v2`：新增 128 字节 `MinfTensorEntry` 张量目录、64 字节对齐校验及 IEEE CRC32 校验。
+  2. 在 [llama_model.cpp](../src/model/llama_model.cpp) 实现 v1/v2 双格式兼容加载、按张量名绑定、**`q_proj/k_proj/v_proj` bias** 前向注入（RoPE 之前）、`double` 精度预计算 RoPE `cos/sin` 缓存表（[kernels.h](../include/mini_infer/kernels.h) `rope_apply_cached`），并支持 `--inspect` 与 `--dump`。
+  3. 升级 [export_hf.py](../tools/export_hf.py) 支持 `bfloat16 -> float32` 转换、导出 `q/k/v bias` 与词表/merges/special_tokens 块及 JSON 清单。
   4. 新增单测 `test_minf_v2_and_qkv_bias`（`6/6` 测试套件全部通过）。
 - **Phase 2 Gate 实测证据**：
   - 导出目标模型（`dim=896, hidden=4864, layers=24, heads=14/2, vocab=151936, tie=1, flags=0x3`）共 `1,980,276,032 bytes`（`293` 个张量，含 QKV bias）。
@@ -80,8 +80,8 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 4, d
 ## Phase 3 — 真实模型 FP32 逐层对齐 HuggingFace（Golden Gate）
 
 - **完成内容**：
-  1. 新增 [dump_reference.py](..\tools\dump_reference.py)：加载 `Qwen2.5-0.5B-Instruct`（FP32 CPU），对固定中文对话提示词（16 tokens）导出 `embedding`、`layer_00..23`、`final_norm`、`logits` 以及 32 步 greedy 解码序列。
-  2. 新增 [compare_golden.py](..\tools\compare_golden.py)：自动调用 `mini_infer_cli`（`--backend avx2 --temp 0 --dump`），逐层核验相对误差与 32-token greedy 一致性。
+  1. 新增 [dump_reference.py](../tools/dump_reference.py)：加载 `Qwen2.5-0.5B-Instruct`（FP32 CPU），对固定中文对话提示词（16 tokens）导出 `embedding`、`layer_00..23`、`final_norm`、`logits` 以及 32 步 greedy 解码序列。
+  2. 新增 [compare_golden.py](../tools/compare_golden.py)：自动调用 `mini_infer_cli`（`--backend avx2 --temp 0 --dump`），逐层核验相对误差与 32-token greedy 一致性。
 - **Phase 3 Gate 实测证据**：
   - 全部 26 个张量（`embedding`、`layer_00..23`、`final_norm`、`logits`）：
     - 最大 L2 相对误差：`3.838e-06`（远低于门槛 `< 1e-3`）
@@ -117,14 +117,14 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 0, d
 ## Phase 4 — 修复 B1/B2 崩溃缺陷 + 纯 C++ Byte-Level BPE 分词器与流式多轮对话
 
 - **完成内容**：
-  1. **修复 Bug B1（Arena 作用域回收）**：在 [memory.h](..\include\mini_infer\memory.h) 新增 `ArenaAllocator::mark()/restore()` 与 RAII `ArenaScope`（保留 `peak_offset_`），并在 `gemv_q8_0_*`、`gemm_q8_0_avx2`（[quant_kernels.cpp](..\src\ops\quant_kernels.cpp)）及 `paged_attention_decode`（[paged_kv_cache.cpp](..\src\kv_cache\paged_kv_cache.cpp)）内按作用域即时回收草稿内存。
-  2. **修复 Bug B2（Chunked Prefill）**：在 [llama_model.cpp](..\src\model\llama_model.cpp) 实现 `kPrefillChunkSize = 256` 分块预填充（支持任意长序列与跨 chunk `--dump` 拼接）。
-  3. **收紧单测与补充回归**：[test_all.cpp](..\tests\test_all.cpp) 在保留原有断言的前提下新增 `Q8_0` `> 0.999` 门限断言、新增 `M=600` 跨 chunk（FP32 & INT8）回归测试及 `StreamingDecoder` 半截 UTF-8 缓冲单测（`8/8` 测试套件全部通过）。
-  4. **纯 C++20 Qwen2 Byte-Level BPE 分词器**：通过 [gen_unicode_tables.py](..\tools\gen_unicode_tables.py) 生成紧凑 `constexpr` Unicode 表（[unicode_tables.h](..\src\engine\unicode_tables.h)），在 [tokenizer.cpp](..\src\engine\tokenizer.cpp) 实现 Special Tokens 优先切分 → Unicode NFC 归一化 → 手写 UTF-8 码点级 7 分支预切分（无 `std::regex`）→ GPT-2 Byte-to-Unicode + 最小堆 BPE 合并与 `StreamingDecoder`。
-  5. **流式多轮对话 CLI**：[main.cpp](..\src\cli\main.cpp) 新增 `--chat`、`--system`、`--tokenize`、`--tokenize-batch` 与 Windows `SetConsoleOutputCP(CP_UTF8)`，支持 ChatML 模板、EOS（`151645/151643`）停机及跨轮增量复用 `PagedKVCacheManager`。
+  1. **修复 Bug B1（Arena 作用域回收）**：在 [memory.h](../include/mini_infer/memory.h) 新增 `ArenaAllocator::mark()/restore()` 与 RAII `ArenaScope`（保留 `peak_offset_`），并在 `gemv_q8_0_*`、`gemm_q8_0_avx2`（[quant_kernels.cpp](../src/ops/quant_kernels.cpp)）及 `paged_attention_decode`（[paged_kv_cache.cpp](../src/kv_cache/paged_kv_cache.cpp)）内按作用域即时回收草稿内存。
+  2. **修复 Bug B2（Chunked Prefill）**：在 [llama_model.cpp](../src/model/llama_model.cpp) 实现 `kPrefillChunkSize = 256` 分块预填充（支持任意长序列与跨 chunk `--dump` 拼接）。
+  3. **收紧单测与补充回归**：[test_all.cpp](../tests/test_all.cpp) 在保留原有断言的前提下新增 `Q8_0` `> 0.999` 门限断言、新增 `M=600` 跨 chunk（FP32 & INT8）回归测试及 `StreamingDecoder` 半截 UTF-8 缓冲单测（`8/8` 测试套件全部通过）。
+  4. **纯 C++20 Qwen2 Byte-Level BPE 分词器**：通过 [gen_unicode_tables.py](../tools/gen_unicode_tables.py) 生成紧凑 `constexpr` Unicode 表（[unicode_tables.h](../src/engine/unicode_tables.h)），在 [tokenizer.cpp](../src/engine/tokenizer.cpp) 实现 Special Tokens 优先切分 → Unicode NFC 归一化 → 手写 UTF-8 码点级 7 分支预切分（无 `std::regex`）→ GPT-2 Byte-to-Unicode + 最小堆 BPE 合并与 `StreamingDecoder`。
+  5. **流式多轮对话 CLI**：[main.cpp](../src/cli/main.cpp) 新增 `--chat`、`--system`、`--tokenize`、`--tokenize-batch` 与 Windows `SetConsoleOutputCP(CP_UTF8)`，支持 ChatML 模板、EOS（`151645/151643`）停机及跨轮增量复用 `PagedKVCacheManager`。
 - **Phase 4 Gate 实测证据**：
   - 压力复现：`M=150 --backend int8` 通过（`Arena peak: 8751.56 KB`）；`M=600 --backend avx2` 通过（`Arena peak: 13570 KB`）。
-  - [tokenizer_cases.py](..\tools\tokenizer_cases.py) `--check`（1,250 条覆盖中英混排、缩进代码、`\r\n`、大小写缩写、多位数、4 字节 Emoji、ZWJ、NFD→NFC 及全量 22 个 Special Tokens）：
+  - [tokenizer_cases.py](../tools/tokenizer_cases.py) `--check`（1,250 条覆盖中英混排、缩进代码、`\r\n`、大小写缩写、多位数、4 字节 Emoji、ZWJ、NFD→NFC 及全量 22 个 Special Tokens）：
     - `Encode parity    : 1250/1250 exact match`（100.0%）
     - `Decode parity    : 1250/1250 exact match`（100.0%）
     - `Streaming parity : 1250/1250 exact match`（100.0%）
@@ -159,16 +159,16 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 1, d
 
 - **完成内容**：
   1. **Decode 零堆分配重构与证明**：
-     - 重构 [sampler.h](..\include\mini_infer\sampler.h) / [sampler.cpp](..\src\engine\sampler.cpp)：预分配 `workspace_`，`top_k > 0` 时利用单调性在原始 logits 上用大小为 `K` 的最小堆筛选 Top-K 后再仅对 `K` 个候选计算 `std::exp()`，彻底消除每步 1.2 MB 堆分配与 15 万次 `exp`。
-     - 在 [paged_kv_cache.cpp](..\src\kv_cache\paged_kv_cache.cpp) `allocate_sequence` / `fork_sequence` 预留 `block_ids` 容量，防止跨越 16-token 物理块时触发扩容。
-     - 在 [test_all.cpp](..\tests\test_all.cpp) 重载全局 `operator new` / `new[]` / `delete` 挂载原子计数，`test_zero_heap_alloc_decode` 连续 64 步 decode × 4 种配置（`AVX2_FP32` / `AVX2_INT8` × `temp=0` / `temp=0.8, top_k=40, top_p=0.9`）**堆分配次数严格等于 `0`**。
+     - 重构 [sampler.h](../include/mini_infer/sampler.h) / [sampler.cpp](../src/engine/sampler.cpp)：预分配 `workspace_`，`top_k > 0` 时利用单调性在原始 logits 上用大小为 `K` 的最小堆筛选 Top-K 后再仅对 `K` 个候选计算 `std::exp()`，彻底消除每步 1.2 MB 堆分配与 15 万次 `exp`。
+     - 在 [paged_kv_cache.cpp](../src/kv_cache/paged_kv_cache.cpp) `allocate_sequence` / `fork_sequence` 预留 `block_ids` 容量，防止跨越 16-token 物理块时触发扩容。
+     - 在 [test_all.cpp](../tests/test_all.cpp) 重载全局 `operator new` / `new[]` / `delete` 挂载原子计数，`test_zero_heap_alloc_decode` 连续 64 步 decode × 4 种配置（`AVX2_FP32` / `AVX2_INT8` × `temp=0` / `temp=0.8, top_k=40, top_p=0.9`）**堆分配次数严格等于 `0`**。
   2. **Prefill / Decode 性能攻坚与离线 `Q8_0` `.minf v2`**：
-     - 重构 [quant_kernels.cpp](..\src\ops\quant_kernels.cpp) `gemm_q8_0_avx2`：采用 `4` 行 `M` 寄存器分块 + `64` 列 `N` 条带分片（消除缓存行伪共享与 4x 激活重扫），`M=700` INT8 Prefill 从 `10,289 ms` 降至 **`4,200.84 ms`**。
-     - 新增 `gemv_q8_0_qkv_avx2`、`gemv_q8_0_gate_up_swiglu_avx2` 与 4 行展开 `q8_dot_4rows_avx2`（[llama_model.cpp](..\src\model\llama_model.cpp)），消除同一 `xb` 的重复量化与多余 OpenMP 屏障。
-     - 升级 [export_hf.py](..\tools\export_hf.py) 支持 `--quant q8_0` 离线导出 `models/qwen2.5-0.5b-instruct-q8_0.minf`（`534.19 MB`，`293/293` CRC32 通过），并实现 zero-copy `mmap` 视图加载与单测 `test_offline_q8_minf_v2`（`10/10` 测试套件全部通过）。
+     - 重构 [quant_kernels.cpp](../src/ops/quant_kernels.cpp) `gemm_q8_0_avx2`：采用 `4` 行 `M` 寄存器分块 + `64` 列 `N` 条带分片（消除缓存行伪共享与 4x 激活重扫），`M=700` INT8 Prefill 从 `10,289 ms` 降至 **`4,200.84 ms`**。
+     - 新增 `gemv_q8_0_qkv_avx2`、`gemv_q8_0_gate_up_swiglu_avx2` 与 4 行展开 `q8_dot_4rows_avx2`（[llama_model.cpp](../src/model/llama_model.cpp)），消除同一 `xb` 的重复量化与多余 OpenMP 屏障。
+     - 升级 [export_hf.py](../tools/export_hf.py) 支持 `--quant q8_0` 离线导出 `models/qwen2.5-0.5b-instruct-q8_0.minf`（`534.19 MB`，`293/293` CRC32 通过），并实现 zero-copy `mmap` 视图加载与单测 `test_offline_q8_minf_v2`（`10/10` 测试套件全部通过）。
   3. **真实模型冷缓存压测、PPL 门禁与 `llama.cpp` 对标**：
-     - 升级 [bench_engine.cpp](..\benchmarks\bench_engine.cpp) 全量基于真实 24 层 `Qwen2.5-0.5B-Instruct` 运行并输出 `build/bench_phase5.json`（移除合成权重基准）。
-     - 新增 `--eval-ppl`（[main.cpp](..\src\cli\main.cpp)）与 [eval_ppl.py](..\tools\eval_ppl.py)，在 `259 tokens` 真实中英文本验证 `Q8_0` vs `FP32` PPL 相对差 **`0.7893%`**（`< 1%`）。
+     - 升级 [bench_engine.cpp](../benchmarks/bench_engine.cpp) 全量基于真实 24 层 `Qwen2.5-0.5B-Instruct` 运行并输出 `build/bench_phase5.json`（移除合成权重基准）。
+     - 新增 `--eval-ppl`（[main.cpp](../src/cli/main.cpp)）与 [eval_ppl.py](../tools/eval_ppl.py)，在 `259 tokens` 真实中英文本验证 `Q8_0` vs `FP32` PPL 相对差 **`0.7893%`**（`< 1%`）。
      - 下载官方 `llama.cpp`（`b13418` win-cpu-x64）与 `qwen2.5-0.5b-instruct-q8_0.gguf` 在本机纯 CPU（`-ngl 0 -p 128 -n 64`）实测对标。
 - **Phase 5 Gate 实测证据**：
   - `test_zero_heap_alloc_decode`：`64 steps × 4 configs = 0 heap allocs`（`10/10` 单测全过）。
@@ -212,15 +212,15 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 2, d
 
 - **完成内容**：
   1. **修复 P1（小 Batch GEMM 二维/L1 复用分块与核融合）**：
-     - 重构 [avx2_kernels.cpp](..\src\ops\avx2_kernels.cpp) `gemm_fp32_avx2` 与 [quant_kernels.cpp](..\src\ops\quant_kernels.cpp) `gemm_q8_0_prequant_avx2`，采用 `nb` 外层 + `kTileN = 16` L1 复用分块与 `dynamic` 均衡调度，使权重每个 decode step 仅从 DRAM 流式读取 1 遍并在 L1 内复用跨 batch 激活行；同时新增融合核 `gemm_q8_0_qkv_prequant_avx2` 与 `gemm_q8_0_gate_up_swiglu_prequant_avx2`（[kernels.h](..\include\mini_infer\kernels.h)），将单层 OpenMP 屏障削减至 4 次并免除 `HB2` 往返读写。
+     - 重构 [avx2_kernels.cpp](../src/ops/avx2_kernels.cpp) `gemm_fp32_avx2` 与 [quant_kernels.cpp](../src/ops/quant_kernels.cpp) `gemm_q8_0_prequant_avx2`，采用 `nb` 外层 + `kTileN = 16` L1 复用分块与 `dynamic` 均衡调度，使权重每个 decode step 仅从 DRAM 流式读取 1 遍并在 L1 内复用跨 batch 激活行；同时新增融合核 `gemm_q8_0_qkv_prequant_avx2` 与 `gemm_q8_0_gate_up_swiglu_prequant_avx2`（[kernels.h](../include/mini_infer/kernels.h)），将单层 OpenMP 屏障削减至 4 次并免除 `HB2` 往返读写。
   2. **修复 P2（物理 KV 守恒遥测）与并行 `paged_attention_batch_decode`**：
-     - 升级 [paged_kv_cache.h](..\include\mini_infer\paged_kv_cache.h) / [paged_kv_cache.cpp](..\src\kv_cache\paged_kv_cache.cpp) `KVTelemetry`：严格按物理块去重统计 `physical_used_slots` 与 `physical_utilization`（恒满足 `<= 1.0`），并与 `logical_tokens` / `prefix_sharing_saved_blocks` 分离；实现跨 `(b, h)` OpenMP 并行的 `paged_attention_batch_decode`（与单序列复用了 `compute_head_attention` 辅助函数）。
+     - 升级 [paged_kv_cache.h](../include/mini_infer/paged_kv_cache.h) / [paged_kv_cache.cpp](../src/kv_cache/paged_kv_cache.cpp) `KVTelemetry`：严格按物理块去重统计 `physical_used_slots` 与 `physical_utilization`（恒满足 `<= 1.0`），并与 `logical_tokens` / `prefix_sharing_saved_blocks` 分离；实现跨 `(b, h)` OpenMP 并行的 `paged_attention_batch_decode`（与单序列复用了 `compute_head_attention` 辅助函数）。
   3. **真 Batched Decode 与前缀共享调度器**：
-     - 在 [llama_model.h](..\include\mini_infer\llama_model.h) / [llama_model.cpp](..\src\model\llama_model.cpp) 实现 `LlamaModel::forward_batch_decode`，合并活跃序列的 QKV、O、Gate/Up/Down 及 `151,936 × 896` `lm_head` 为单步 Batched GEMM，并对 `INT8` 后端复用单次量化激活。
-     - 升级 [scheduler.h](..\include\mini_infer\scheduler.h) / [scheduler.cpp](..\src\engine\scheduler.cpp)：将 `ContinuousBatchScheduler::step` 与 `run_static_batch_baseline` 全部接入 `forward_batch_decode`，新增 `register_shared_prefix` / `clear_shared_prefix` 支持公共前缀一次 prefill 后零拷贝 `fork_sequence` + 增量 suffix prefill + 尾块 CoW 隔离。
+     - 在 [llama_model.h](../include/mini_infer/llama_model.h) / [llama_model.cpp](../src/model/llama_model.cpp) 实现 `LlamaModel::forward_batch_decode`，合并活跃序列的 QKV、O、Gate/Up/Down 及 `151,936 × 896` `lm_head` 为单步 Batched GEMM，并对 `INT8` 后端复用单次量化激活。
+     - 升级 [scheduler.h](../include/mini_infer/scheduler.h) / [scheduler.cpp](../src/engine/scheduler.cpp)：将 `ContinuousBatchScheduler::step` 与 `run_static_batch_baseline` 全部接入 `forward_batch_decode`，新增 `register_shared_prefix` / `clear_shared_prefix` 支持公共前缀一次 prefill 后零拷贝 `fork_sequence` + 增量 suffix prefill + 尾块 CoW 隔离。
   4. **单测与 Gate 1–4 真实模型验证套件**：
-     - 在 [test_all.cpp](..\tests\test_all.cpp) 新增 `test_paged_kv_telemetry_conservation` 与 `test_batched_decode_and_scheduler_parity`（`12/12` 全部通过）。
-     - 新增 [bench_phase6.cpp](..\benchmarks\bench_phase6.cpp)（[CMakeLists.txt](..\CMakeLists.txt) `mini_infer_phase6`）与 [verify_phase6.py](..\tools\verify_phase6.py)，全量基于真实 24 层 `Qwen2.5-0.5B-Instruct` 实测 Gates 1–4 并输出 `build/bench_phase6.json`。
+     - 在 [test_all.cpp](../tests/test_all.cpp) 新增 `test_paged_kv_telemetry_conservation` 与 `test_batched_decode_and_scheduler_parity`（`12/12` 全部通过）。
+     - 新增 [bench_phase6.cpp](../benchmarks/bench_phase6.cpp)（[CMakeLists.txt](../CMakeLists.txt) `mini_infer_phase6`）与 [verify_phase6.py](../tools/verify_phase6.py)，全量基于真实 24 层 `Qwen2.5-0.5B-Instruct` 实测 Gates 1–4 并输出 `build/bench_phase6.json`。
 - **Phase 6 Gate 实测证据（`Qwen2.5-0.5B-Instruct`, `build/bench_phase6.json`）**：
   - **Gate 1（`N=10` 异构并发等价性）**：`Q8_0` 与 `FP32` 均 **`10/10` 逐 token 完全一致**（含共享前缀 CoW 拷贝 `6` 次、紧缩 KV 抢占重算 `4` 次、节省峰值物理块 `15` 块、峰值物理利用率 `0.9653 <= 1.0`、零 KV 块泄漏）。
   - **Gate 2A（Batched Decode GEMM 扩展曲线，`ctx=128`, `threads=12`）**：
@@ -263,12 +263,12 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 2, d
 
 - **完成内容**：
   1. **精修 Gate 4 净省块数口径与 `audit.ps1` 自动校验**：
-     - 修正 [bench_phase6.cpp](..\benchmarks\bench_phase6.cpp)、[verify_phase6.py](..\tools\verify_phase6.py) 与文档中的 Gate 4 统计口径，将无共享 (`104` 块) vs 前缀共享 (`28` 块) 的净节省峰值物理块严格对齐为 **`104 - 28 = 76` 块（`73.08%` 净峰值 KV 节省）**，并单独标注 8 条子查询复用了 **`88` 个完整前缀块引用**；同步修正 `bench_phase6.cpp:396/406` 注释笔误（`170 blocks`）。
-     - 在 [audit.ps1](..\scripts\audit.ps1) 中集成 `golden.phase6`（存在 `build/bench_phase6.json` 时自动执行 `python tools/verify_phase6.py --check-only`）。
+     - 修正 [bench_phase6.cpp](../benchmarks/bench_phase6.cpp)、[verify_phase6.py](../tools/verify_phase6.py) 与文档中的 Gate 4 统计口径，将无共享 (`104` 块) vs 前缀共享 (`28` 块) 的净节省峰值物理块严格对齐为 **`104 - 28 = 76` 块（`73.08%` 净峰值 KV 节省）**，并单独标注 8 条子查询复用了 **`88` 个完整前缀块引用**；同步修正 `bench_phase6.cpp:396/406` 注释笔误（`170 blocks`）。
+     - 在 [audit.ps1](../scripts/audit.ps1) 中集成 `golden.phase6`（存在 `build/bench_phase6.json` 时自动执行 `python tools/verify_phase6.py --check-only`）。
   2. **系统设计白皮书与架构/面试宝典终稿**：
      - 新建 [DESIGN.md](DESIGN.md)：含端到端 Mermaid 架构图、`.minf v2` 字节布局图、`ArenaScope + Chunked Prefill` 零分配生命周期、`Q8_0` `maddubs` `[-127, 127]` 防溢出数学证明与 `nb` 外层 L1 分块、`PagedKVCache` 六维块池与 CoW 状态机、物理利用率守恒与 `ContinuousBatchScheduler` Roofline 分析。
      - 彻底重写 [ARCHITECTURE_AND_INTERVIEW.md](ARCHITECTURE_AND_INTERVIEW.md)：全量替换 Phase 0 合成权重占位为真实 `Qwen2.5-0.5B-Instruct` Phase 3–6 审计数据，产出 **3 版可直接复制的简历项目描述**（AI Infra 专项版 / C++ 高性能通用版 / 一页纸精炼 4 行版）及 **15 道深水区面试追问与真实排障故事**。
-  3. **打磨门面 [README.md](..\README.md)**：补充真实 `mini_infer_cli.exe --chat` 3 轮中英与 C++ 代码生成实录（展示 `reusing 0 -> 50 -> 85 KV tokens` 增量 KV 复用）、完整从 HuggingFace 下载到全门禁复现命令及文档导航表，并将 `docs/reviews/review-4.md` 纳入版本库。
+  3. **打磨门面 [README.md](../README.md)**：补充真实 `mini_infer_cli.exe --chat` 3 轮中英与 C++ 代码生成实录（展示 `reusing 0 -> 50 -> 85 KV tokens` 增量 KV 复用）、完整从 HuggingFace 下载到全门禁复现命令及文档导航表，并将 `docs/reviews/review-4.md` 纳入版本库。
 - **Phase 8 终局验证结果**：
   - `python tools/eval_ppl.py`：FP32 PPL `81.633248` vs Q8_0 PPL `80.988876`，相对差 **`0.7893% < 1%`**（PASS）。
   - `python tools/verify_phase6.py`：`net_saved_blocks = 76 (73.08%)`、全部 23 项 Gate 1–4 断言全绿通过（`ALL PHASE 6 GATES PASSED!`）。
@@ -308,16 +308,16 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 0, d
        - `t=4`：`B=1` **`49.77 vs 43.24 tok/s`**（**`1.15x`**）；`B=8` **`169.38 vs 181.49 tok/s`**（**`93.3%`** of AVX-VNNI）；
        - `t=12`：`B=1` `43.33 vs 77.12 tok/s`（`56.2%`）；`B=8` **`217.56 vs 281.55 tok/s`**（**`5.02x`** 扩缩，**`77.3%`** of AVX-VNNI）。
   2. **Task 2 — 零破坏扩展跨家族支持（`MinfHeader` 严格保持 64B）**：
-     - [minf_format.h](..\include\mini_infer\minf_format.h) 新增 `kMinfFlagLlama3Rope = 1u << 2`、`kMinfFlagLlama3Tokenizer = 1u << 3`；旧 `qwen2.5-0.5b` `.minf` 与 `tiny_model.minf` **无需重导**直接通过全部测试。
-     - [llama_model.cpp](..\src\model\llama_model.cpp) 实现 `double` 精度 `compute_rope_inv_freq`（完全匹配 HF `_compute_llama3_parameters` 三段波长平滑公式，从 `"model.rope_scaling"` FP32 `[4]` 加载）。
-     - [tokenizer.cpp](..\src\engine\tokenizer.cpp) 新增 `TokenizerProfile::LLAMA3`（跳过 NFC、`\\p{N}{1,3}`、动态识别 `<|eot_id|>` / `<|end_of_text|>`、256B 首字节查表加速）。
-     - [main.cpp](..\src\cli\main.cpp) `--chat` 自动识别 ChatML 与 Llama-3 Instruct 模板并保留增量 KV 复用。
-     - [export_hf.py](..\tools\export_hf.py) 重构为按张量流式读取/量化写入（控制峰值内存 `< 2 GB`），支持 `--max-seq-len` 与自动探测 Llama-3 flags。
-     - [test_all.cpp](..\tests\test_all.cpp) 新增 `test_llama3_rope_and_tokenizer_profile`（`13/13` 全过，零警告，64 步 Decode 仍严格 `0` 堆分配）。
+     - [minf_format.h](../include/mini_infer/minf_format.h) 新增 `kMinfFlagLlama3Rope = 1u << 2`、`kMinfFlagLlama3Tokenizer = 1u << 3`；旧 `qwen2.5-0.5b` `.minf` 与 `tiny_model.minf` **无需重导**直接通过全部测试。
+     - [llama_model.cpp](../src/model/llama_model.cpp) 实现 `double` 精度 `compute_rope_inv_freq`（完全匹配 HF `_compute_llama3_parameters` 三段波长平滑公式，从 `"model.rope_scaling"` FP32 `[4]` 加载）。
+     - [tokenizer.cpp](../src/engine/tokenizer.cpp) 新增 `TokenizerProfile::LLAMA3`（跳过 NFC、`\\p{N}{1,3}`、动态识别 `<|eot_id|>` / `<|end_of_text|>`、256B 首字节查表加速）。
+     - [main.cpp](../src/cli/main.cpp) `--chat` 自动识别 ChatML 与 Llama-3 Instruct 模板并保留增量 KV 复用。
+     - [export_hf.py](../tools/export_hf.py) 重构为按张量流式读取/量化写入（控制峰值内存 `< 2 GB`），支持 `--max-seq-len` 与自动探测 Llama-3 flags。
+     - [test_all.cpp](../tests/test_all.cpp) 新增 `test_llama3_rope_and_tokenizer_profile`（`13/13` 全过，零警告，64 步 Decode 仍严格 `0` 堆分配）。
   3. **Task 3 — 双新模型真实权重导出与全套 Golden 门禁证据**（ModelScope CDN 下载，HF 直连被重置）：
      - **`Qwen2.5-1.5B-Instruct`**（`28L, dim=1536, GQA 12:2, qkv_bias=True, tie=1`）：
        - `--inspect`：FP32 `5892.76 MB` (`341/341`)、Q8_0 `1660.58 MB` (`341/341`)；
-       - Tokenizer：[tokenizer_cases.py](..\tools\tokenizer_cases.py) **`1250/1250`** encode/decode/streaming 100.0% 一致；
+       - Tokenizer：[tokenizer_cases.py](../tools/tokenizer_cases.py) **`1250/1250`** encode/decode/streaming 100.0% 一致；
        - HF FP32 对齐：31 张量最大 L2 相对误差 **`3.239e-05`**（`< 1e-3`），Greedy **`32/32`** 一致；
        - `eval_ppl.py`（259 tok）：FP32 `44.234514` vs Q8_0 `43.785827`（相对差 **`1.0143% < 1.5%`**）；
        - 两轮 `--chat`：`reusing 50 KV tokens` → 精准召回 `星海C++20`（`kv_len=75`）。
@@ -332,7 +332,7 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 0, d
        - `Llama-3.2-1B-Instruct`（`1326.07 MB`）：Prefill **`87.57 tok/s`**，Decode **`25.02 tok/s`**（`t=20`: Prefill `53.95`, Decode `15.22`）
        - `Qwen2.5-1.5B-Instruct`（`1656.62 MB`）：Prefill **`61.32 tok/s`**，Decode **`20.07 tok/s`**（`t=20`: Prefill `40.31`, Decode `11.23`）
   4. **Task 4 — 开源 CI 与文档同步**：
-     - 新增 [ci.yml](..\.github\workflows\ci.yml)（`ubuntu-latest` GCC + `windows-latest` MSYS2 MinGW64 `-Werror` 构建与 `mini_infer_tests`），并将 `-Wa,-muse-unaligned-vector-move` 限制在 `MINGW` 条件分支。
+     - 新增 [ci.yml](../.github/workflows/ci.yml)（`ubuntu-latest` GCC + `windows-latest` MSYS2 MinGW64 `-Werror` 构建与 `mini_infer_tests`），并将 `-Wa,-muse-unaligned-vector-move` 限制在 `MINGW` 条件分支。
      - 同步更新 `README.md`、`docs/DESIGN.md`、`docs/ARCHITECTURE_AND_INTERVIEW.md` 与 `docs/PROGRESS.md`。
 
 ### Phase 9 `scripts/audit.ps1 -Since v1.0.0` 汇总表
@@ -361,11 +361,11 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 4, d
 
 ## v1.1.0 — Review 5 微打磨与封版
 
-- **依据**：[review-5.md](reviews\review-5.md)（Phase 9 四道门禁与双新模型盲测全部一次通过）。
+- **依据**：[review-5.md](reviews/review-5.md)（Phase 9 四道门禁与双新模型盲测全部一次通过）。
 - **完成内容**：
-  1. [test_all.cpp](..\tests\test_all.cpp) 顶部显式补上 `#include <algorithm>`（消除 Linux/libc++ 下 `std::max` 的 CI 隐患）。
-  2. [tokenizer.cpp](..\src\engine\tokenizer.cpp) `Tokenizer::load_bpe()` 动态 EOS 识别补齐 `"<|eom_id|>"`（对齐 `Llama-3.2-1B-Instruct/config.json` 全部 3 个 `eos_token_id`: `128001, 128008, 128009`），并在 `test_llama3_rope_and_tokenizer_profile` 中新增对应断言（未修改或删除任何既有断言）。
-  3. 同步更新 [README.md](..\README.md)（Mermaid 架构图与目录树 `Pure-C++ Qwen2 & Llama-3 BPE`、`13 unit test suites`、文档表 `Phase 0–9`）与 [ARCHITECTURE_AND_INTERVIEW.md](ARCHITECTURE_AND_INTERVIEW.md)（简历版本 B 第 3–4 条同步双家族三模型 `5,440` 累计分词用例与 `N=10` 抢占/CoW `10/10` 连续批处理一致性验证及双平台 CI）。
+  1. [test_all.cpp](../tests/test_all.cpp) 顶部显式补上 `#include <algorithm>`（消除 Linux/libc++ 下 `std::max` 的 CI 隐患）。
+  2. [tokenizer.cpp](../src/engine/tokenizer.cpp) `Tokenizer::load_bpe()` 动态 EOS 识别补齐 `"<|eom_id|>"`（对齐 `Llama-3.2-1B-Instruct/config.json` 全部 3 个 `eos_token_id`: `128001, 128008, 128009`），并在 `test_llama3_rope_and_tokenizer_profile` 中新增对应断言（未修改或删除任何既有断言）。
+  3. 同步更新 [README.md](../README.md)（Mermaid 架构图与目录树 `Pure-C++ Qwen2 & Llama-3 BPE`、`13 unit test suites`、文档表 `Phase 0–9`）与 [ARCHITECTURE_AND_INTERVIEW.md](ARCHITECTURE_AND_INTERVIEW.md)（简历版本 B 第 3–4 条同步双家族三模型 `5,440` 累计分词用例与 `N=10` 抢占/CoW `10/10` 连续批处理一致性验证及双平台 CI）。
   4. 将 `docs/reviews/review-5.md` 纳入版本库，执行 `scripts/audit.ps1 -Since review-5` 并封版标签 `v1.1.0`。
 
 ### `v1.1.0` `scripts/audit.ps1 -Since review-5` 汇总表
