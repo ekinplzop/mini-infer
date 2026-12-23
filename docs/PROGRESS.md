@@ -429,7 +429,7 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 0, d
 ```text
 Check                Status Detail
 -----                ------ ------
-git.history          PASS   21 commits, phase tags: phase-0,phase-2,phase-3,phase-4,phase-5,phase-6,phase-8,phase-9
+git.history          PASS   23 commits, phase tags: phase-0,phase-10,phase-2,phase-3,phase-4,phase-5,phase-6,phase-8,phase-9
 git.worktree         PASS   clean (updated after commit)
 cmake.sources        PASS   15 sources all present
 build.configure      PASS   ok
