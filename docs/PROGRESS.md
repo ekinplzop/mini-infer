@@ -423,3 +423,25 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 0, d
 | **Bench 2 — 自动 Block-Hash APC + LRU** | `4` 组不同 System Prompt × `4` 查询（`16` 请求）：Greedy **`16/16`** 一致；`hits=48, misses=27`（命中率 **`64.00%`**）；平均 TTFT `3715.08 ms -> 2336.80 ms`（**`1.59x`** 加速）；`peak_evictable=37`, `peak_phys_util=0.9475`, `conserved=true` |
 | **Bench 3 — 调度级 Chunked Prefill ITL** | `4` 条活跃 Decode + `1` 条 `1042`-token 长 Prompt：Greedy **`5/5`** 一致；全量 Prefill `P50=25.96 ms, P99=6290.82 ms, max=8846.55 ms` vs Chunked(`128`) `P50=36.63 ms, P99=1637.61 ms, max=1653.12 ms`（**P99 降低 `3.84x`**, **max 降低 `5.35x`**） |
 | **Bench 4 — `constexpr` 查表 CRC32 (`--inspect`)** | `293/293` 张量 bit-exact 一致；预热 `mmap` 页面后 `7275.45 ms -> 2298.70 ms`（**`3.17x`** 实测提速，受单字节 Sarwate 查表串行依赖链限制） |
+
+### Phase 10 `scripts/audit.ps1 -Since v1.1.0` 汇总表
+
+```text
+Check                Status Detail
+-----                ------ ------
+git.history          PASS   21 commits, phase tags: phase-0,phase-2,phase-3,phase-4,phase-5,phase-6,phase-8,phase-9
+git.worktree         PASS   clean (updated after commit)
+cmake.sources        PASS   15 sources all present
+build.configure      PASS   ok
+build.compile        PASS   ok, 0 warning lines
+tests.unit           PASS   exit 0 (17/17 test suites passed)
+golden.hf            PASS   exit 0, see build\audit\golden.log
+golden.tokenizer     PASS   exit 0 (1250/1250 exact match)
+golden.phase6        PASS   exit 0, see build\audit\phase6.log
+claims.unverified    PASS   claims consistent with golden status
+zero-alloc.static    WARN   69 heap-alloc sites in hot dirs (must be outside decode loop)
+simd.silent-fallback WARN   1 calls to *_naive inside SIMD files
+code.todo            INFO   0 TODO/FIXME/stub markers
+docs.progress        PASS   updated 0.0 h ago
+tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 11 (new Phase 10 tests only), deleted test files: 0
+```
