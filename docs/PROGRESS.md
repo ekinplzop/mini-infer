@@ -486,3 +486,26 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 11 (
 | :--- | :---: | :---: | :---: | :---: |
 | **`Qwen2.5-0.5B-Instruct`** | `530.24 MB` / `68.18 tok/s` / `80.97` (`0.81%`) | **`338.28 MB` / `89.85 tok/s`** / `99.08` (`21.38%`) | **`1.32x`** (`1.21x` vs `llama.cpp` Q8_0) | `81.63` |
 | **`Qwen2.5-1.5B-Instruct`** | `1,656.62 MB` / `22.61 tok/s` / `43.74` (`1.11%`) | **`953.78 MB` / `34.07 tok/s`** / `48.16` (`8.88%`) | **`1.51x`** (`t=12`: `33.05 tok/s`) | `44.23` |
+
+### Phase 11 `scripts/audit.ps1 -Since review-6` 汇总表
+
+```text
+Check                Status Detail
+-----                ------ ------
+git.history          PASS   25 commits, phase tags: phase-0,phase-10,phase-2,phase-3,phase-4,phase-5,phase-6,phase-8,phase-9
+git.worktree         PASS   clean
+cmake.sources        PASS   17 sources all present
+build.configure      PASS   ok
+build.compile        PASS   ok, 0 warning lines
+tests.unit           PASS   exit 0 (20/20 test suites passed)
+golden.hf            PASS   exit 0, see build\audit\golden.log
+golden.tokenizer     PASS   exit 0 (1250/1250 exact match)
+golden.phase6        PASS   exit 0, see build\audit\phase6.log
+claims.unverified    PASS   claims consistent with golden status
+zero-alloc.static    WARN   108 heap-alloc sites in hot dirs (must be outside decode loop)
+simd.silent-fallback WARN   2 calls to *_naive inside SIMD files
+code.todo            INFO   0 TODO/FIXME/stub markers
+docs.progress        PASS   updated 0.0 h ago
+docs.local-paths     PASS   0 local drive URIs in tracked files
+tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 10 (new Phase 11 tests only), deleted test files: 0
+```
