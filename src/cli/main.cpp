@@ -43,6 +43,7 @@ void print_usage() {
               << "  --prompt <text>       Input prompt string\n"
               << "  --tokens <ids>        Comma-separated token IDs (e.g. 1,2,3,4)\n"
               << "  --backend <mode>      naive | avx2 | int8 (default: avx2)\n"
+              << "  --kv-dtype <type>     fp32 | fp16 (default: fp32)\n"
               << "  --threads <N>         OpenMP thread count (default: runtime default)\n"
               << "  --eval-ppl <toks.bin> Compute teacher-forced PPL on binary token IDs\n"
               << "  --max-tokens <N>      Max tokens to generate per turn (default: 64 in chat, 16 otherwise)\n"
@@ -147,7 +148,7 @@ int run_tokenize_batch(const Tokenizer& tok, const std::string& in_path, const s
     return 0;
 }
 
-int run_eval_ppl(LlamaModel& model, const std::string& tok_path) {
+int run_eval_ppl(LlamaModel& model, const std::string& tok_path, KVDType kv_dtype) {
     std::ifstream in(tok_path, std::ios::binary);
     if (!in.is_open()) {
         std::cerr << "Failed to open PPL token file: " << tok_path << "\n";
@@ -162,14 +163,15 @@ int run_eval_ppl(LlamaModel& model, const std::string& tok_path) {
     std::vector<int32_t> tokens(count);
     in.read(reinterpret_cast<char*>(tokens.data()), count * sizeof(int32_t));
 
-    const auto& cfg = model.config();
+    ModelConfig kv_cfg = model.config();
+    kv_cfg.kv_dtype = kv_dtype;
     const int32_t num_blocks = std::max<int32_t>(
         8,
-        (static_cast<int32_t>(count) + cfg.kv_block_size - 1) / cfg.kv_block_size + 4);
-    PagedKVCacheManager kv_cache(cfg, num_blocks);
+        (static_cast<int32_t>(count) + kv_cfg.kv_block_size - 1) / kv_cfg.kv_block_size + 4);
+    PagedKVCacheManager kv_cache(kv_cfg, num_blocks);
     kv_cache.allocate_sequence(0);
 
-    std::vector<float> logits(cfg.vocab_size);
+    std::vector<float> logits(kv_cfg.vocab_size);
     double sum_nll = 0.0;
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -180,11 +182,11 @@ int run_eval_ppl(LlamaModel& model, const std::string& tok_path) {
         }
         const int32_t target = tokens[i + 1];
         double max_l = logits[0];
-        for (int32_t v = 1; v < cfg.vocab_size; ++v) {
+        for (int32_t v = 1; v < kv_cfg.vocab_size; ++v) {
             if (logits[v] > max_l) max_l = logits[v];
         }
         double sum_exp = 0.0;
-        for (int32_t v = 0; v < cfg.vocab_size; ++v) {
+        for (int32_t v = 0; v < kv_cfg.vocab_size; ++v) {
             sum_exp += std::exp(static_cast<double>(logits[v]) - max_l);
         }
         const double log_z = max_l + std::log(sum_exp);
@@ -200,6 +202,7 @@ int run_eval_ppl(LlamaModel& model, const std::string& tok_path) {
     std::cout << std::fixed << std::setprecision(6)
               << "[ppl] tokens=" << count
               << " backend=" << backend_name(model.backend())
+              << " kv=" << kv_dtype_name(kv_dtype)
               << " mean_nll=" << mean_nll
               << " ppl=" << ppl
               << " elapsed_ms=" << std::setprecision(2) << ms << "\n";
@@ -212,8 +215,10 @@ int run_chat_mode(
     const std::string& system_prompt,
     const std::string& single_prompt,
     int32_t max_tokens,
-    SamplerConfig samp_cfg) {
-    const auto& cfg = model.config();
+    SamplerConfig samp_cfg,
+    KVDType kv_dtype) {
+    ModelConfig cfg = model.config();
+    cfg.kv_dtype = kv_dtype;
     const Tokenizer& tok = model.tokenizer();
 
     // Pre-allocate generous paged KV blocks for multi-turn incremental conversation (e.g., up to 4096 tokens)
@@ -368,6 +373,7 @@ int main(int argc, char** argv) {
     std::string system_prompt;
     std::string tokens_csv;
     std::string backend_str = "avx2";
+    std::string kv_dtype_str = "fp32";
     int32_t num_threads = 0;
     std::string ppl_path;
     std::string dump_dir;
@@ -409,6 +415,8 @@ int main(int argc, char** argv) {
             tokens_csv = argv[++i];
         } else if (arg == "--backend" && i + 1 < argc) {
             backend_str = argv[++i];
+        } else if (arg == "--kv-dtype" && i + 1 < argc) {
+            kv_dtype_str = argv[++i];
         } else if (arg == "--threads" && i + 1 < argc) {
             num_threads = std::stoi(argv[++i]);
         } else if (arg == "--eval-ppl" && i + 1 < argc) {
@@ -451,6 +459,16 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    KVDType kv_dtype = KVDType::FP32;
+    if (kv_dtype_str == "fp32") {
+        kv_dtype = KVDType::FP32;
+    } else if (kv_dtype_str == "fp16") {
+        kv_dtype = KVDType::FP16;
+    } else {
+        std::cerr << "Unknown kv-dtype: " << kv_dtype_str << "\n";
+        return 1;
+    }
+
     if (num_threads > 0) {
         omp_set_num_threads(num_threads);
     }
@@ -459,7 +477,7 @@ int main(int argc, char** argv) {
     auto model = LlamaModel::load_from_minf(model_path, backend, need_int8);
 
     if (!ppl_path.empty()) {
-        return run_eval_ppl(*model, ppl_path);
+        return run_eval_ppl(*model, ppl_path, kv_dtype);
     }
 
     if (has_tokenize) {
@@ -487,14 +505,15 @@ int main(int argc, char** argv) {
                 ? "You are a helpful assistant."
                 : "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
         }
-        return run_chat_mode(*model, system_prompt, prompt, max_tokens, samp_cfg);
+        return run_chat_mode(*model, system_prompt, prompt, max_tokens, samp_cfg, kv_dtype);
     }
 
     if (prompt.empty() && tokens_csv.empty()) {
         prompt = "Hello mini-infer";
     }
 
-    const auto& cfg = model->config();
+    ModelConfig cfg = model->config();
+    cfg.kv_dtype = kv_dtype;
     std::vector<int32_t> prompt_tokens = tokens_csv.empty()
         ? model->tokenizer().encode(prompt)
         : parse_token_csv(tokens_csv);

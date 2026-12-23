@@ -1269,6 +1269,491 @@ void test_llama3_rope_and_tokenizer_profile() {
     std::cout << "  [PASS] test_llama3_rope_and_tokenizer_profile\n";
 }
 
+uint32_t crc32_bitwise_ref(const uint8_t* data, std::size_t len) noexcept {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (std::size_t i = 0; i < len; ++i) {
+        crc ^= static_cast<uint32_t>(data[i]);
+        for (int b = 0; b < 8; ++b) {
+            const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u));
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+void test_online_softmax_and_fp16_kv_cache() {
+    g_tests_run++;
+
+    // 1. Verify constexpr lookup-table CRC32 matches IEEE test vector and bitwise reference bit-exact
+    const char* vec = "123456789";
+    CHECK_TRUE(compute_crc32(reinterpret_cast<const uint8_t*>(vec), 9) == 0xCBF43926u,
+               "CRC32 standard vector mismatch");
+    std::mt19937 rng_crc(10001);
+    std::vector<uint8_t> crc_buf(4096);
+    for (auto& b : crc_buf) b = static_cast<uint8_t>(rng_crc() & 0xFFu);
+    CHECK_TRUE(compute_crc32(crc_buf.data(), crc_buf.size()) ==
+               crc32_bitwise_ref(crc_buf.data(), crc_buf.size()),
+               "CRC32 table != bitwise reference");
+
+    // 2. Single-pass Online Softmax accuracy (< 1e-5) and ZERO Arena scratch usage
+    ModelConfig cfg;
+    cfg.dim = 128;
+    cfg.n_layers = 2;
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 2;
+    cfg.kv_block_size = 16;
+    cfg.max_seq_len = 256;
+    cfg.kv_dtype = KVDType::FP32;
+
+    const int32_t seq_len = 97; // spans 7 physical blocks (6 full + 1 partial)
+    const int32_t kv_dim = cfg.kv_dim();
+    auto k_all = random_vec(static_cast<std::size_t>(seq_len) * kv_dim, 10101, 1.5f);
+    auto v_all = random_vec(static_cast<std::size_t>(seq_len) * kv_dim, 10102, 1.0f);
+    auto q = random_vec(cfg.dim, 10103, 1.5f);
+
+    std::vector<float> dense_out(cfg.dim);
+    dense_attention_reference(dense_out.data(), q.data(), k_all.data(), v_all.data(),
+                              seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim());
+
+    PagedKVCacheManager kv_f32(cfg, 16);
+    CHECK_TRUE(kv_f32.allocate_sequence(1), "kv_f32 alloc failed");
+    for (int32_t t = 0; t < seq_len; ++t) {
+        int32_t blk = -1, off = 0;
+        CHECK_TRUE(kv_f32.append_token_slot(1, blk, off), "kv_f32 append failed");
+        kv_f32.write_kv(0, blk, off,
+                        k_all.data() + static_cast<std::size_t>(t) * kv_dim,
+                        v_all.data() + static_cast<std::size_t>(t) * kv_dim);
+    }
+
+    ArenaAllocator scratch(1024 * 1024);
+    std::vector<float> out_naive(cfg.dim), out_avx(cfg.dim), out_batch(cfg.dim);
+    kv_f32.paged_attention_decode(1, 0, q.data(), out_naive.data(), false, &scratch);
+    kv_f32.paged_attention_decode(1, 0, q.data(), out_avx.data(), true, &scratch);
+    kv_f32.paged_attention_batch_decode({1}, 0, q.data(), out_batch.data(), true, &scratch);
+
+    CHECK_TRUE(scratch.peak_bytes() == 0, "Online Softmax must allocate 0 bytes in Arena");
+    CHECK_TRUE(max_abs_diff(dense_out.data(), out_naive.data(), cfg.dim) < 1e-5,
+               "Online Softmax naive FP32 != dense");
+    CHECK_TRUE(max_abs_diff(dense_out.data(), out_avx.data(), cfg.dim) < 1e-5,
+               "Online Softmax AVX2 FP32 != dense");
+    CHECK_TRUE(max_abs_diff(dense_out.data(), out_batch.data(), cfg.dim) < 1e-5,
+               "Online Softmax batch FP32 != dense");
+    kv_f32.free_sequence(1);
+
+    // 3. F16C FP16 KV Cache: exact 2x memory reduction, accuracy < 5e-3, AVX2 vs naive, CoW isolation
+    ModelConfig cfg_f16 = cfg;
+    cfg_f16.kv_dtype = KVDType::FP16;
+    PagedKVCacheManager kv_f16(cfg_f16, 16);
+    CHECK_TRUE(kv_f16.bytes_per_block() * 2 == kv_f32.bytes_per_block(),
+               "FP16 KV block bytes must be exactly half of FP32");
+    CHECK_TRUE(kv_f16.bytes_per_token() * 2 == kv_f32.bytes_per_token(),
+               "FP16 KV token bytes must be exactly half of FP32");
+
+    CHECK_TRUE(kv_f16.allocate_sequence(2), "kv_f16 alloc failed");
+    for (int32_t t = 0; t < seq_len; ++t) {
+        int32_t blk = -1, off = 0;
+        CHECK_TRUE(kv_f16.append_token_slot(2, blk, off), "kv_f16 append failed");
+        kv_f16.write_kv(0, blk, off,
+                        k_all.data() + static_cast<std::size_t>(t) * kv_dim,
+                        v_all.data() + static_cast<std::size_t>(t) * kv_dim);
+    }
+    std::vector<float> f16_naive(cfg.dim), f16_avx(cfg.dim);
+    scratch.reset();
+    kv_f16.paged_attention_decode(2, 0, q.data(), f16_naive.data(), false, &scratch);
+    kv_f16.paged_attention_decode(2, 0, q.data(), f16_avx.data(), true, &scratch);
+    CHECK_TRUE(scratch.peak_bytes() == 0, "FP16 Online Softmax must allocate 0 bytes in Arena");
+    CHECK_TRUE(max_abs_diff(dense_out.data(), f16_avx.data(), cfg.dim) < 5e-3,
+               "FP16 KV attention error vs dense exceeded 5e-3");
+    CHECK_TRUE(max_abs_diff(f16_naive.data(), f16_avx.data(), cfg.dim) < 1e-5,
+               "FP16 KV AVX2 != naive");
+
+    // Verify fork + CoW under FP16 preserves parent/child bytes cleanly
+    CHECK_TRUE(kv_f16.fork_sequence(2, 3), "FP16 fork failed");
+    int32_t c_blk = -1, c_off = 0, p_blk = -1, p_off = 0;
+    CHECK_TRUE(kv_f16.append_token_slot(3, c_blk, c_off), "FP16 child CoW append failed");
+    CHECK_TRUE(kv_f16.cow_copy_count() == 1, "FP16 CoW copy did not trigger");
+    std::vector<float> ck(kv_dim, 12.5f), cv(kv_dim, -7.25f);
+    kv_f16.write_kv(0, c_blk, c_off, ck.data(), cv.data());
+    CHECK_TRUE(kv_f16.append_token_slot(2, p_blk, p_off), "FP16 parent append failed");
+    std::vector<float> pk(kv_dim, -3.5f), pv(kv_dim, 4.0f);
+    kv_f16.write_kv(0, p_blk, p_off, pk.data(), pv.data());
+    CHECK_TRUE(c_blk != p_blk, "FP16 CoW blocks must diverge");
+
+    std::vector<float> out_c(cfg.dim), out_p(cfg.dim);
+    kv_f16.paged_attention_decode(3, 0, q.data(), out_c.data(), true);
+    kv_f16.paged_attention_decode(2, 0, q.data(), out_p.data(), true);
+    CHECK_TRUE(max_abs_diff(out_c.data(), out_p.data(), cfg.dim) > 1e-2,
+               "FP16 CoW child and parent attention outputs should diverge");
+
+    kv_f16.free_sequence(2);
+    kv_f16.free_sequence(3);
+    CHECK_TRUE(kv_f16.free_blocks() == 16 && kv_f16.used_blocks() == 0, "FP16 KV leaked blocks");
+
+    std::cout << "  [PASS] test_online_softmax_and_fp16_kv_cache\n";
+}
+
+void test_auto_block_hash_prefix_cache_lru() {
+    g_tests_run++;
+
+    ModelConfig cfg;
+    cfg.dim = 64;
+    cfg.hidden_dim = 128;
+    cfg.n_layers = 2;
+    cfg.n_heads = 2;
+    cfg.n_kv_heads = 2;
+    cfg.vocab_size = 128;
+    cfg.max_seq_len = 256;
+    cfg.kv_block_size = 16;
+
+    auto model = LlamaModel::create_synthetic(cfg, 10201, BackendType::AVX2_FP32, false);
+    const int32_t total_blocks = 8; // 128 token slots total
+    PagedKVCacheManager kv(cfg, total_blocks);
+    kv.set_prefix_caching(true);
+
+    auto check_conservation = [&]() {
+        const KVTelemetry t = kv.telemetry();
+        CHECK_TRUE(t.used_blocks + t.free_blocks + t.evictable_blocks == t.total_blocks,
+                   "APC block conservation violated: used+free+evictable != total");
+        CHECK_TRUE(t.physical_utilization <= 1.0 + 1e-9,
+                   "APC physical_utilization > 1.0");
+    };
+
+    // Two distinct 32-token system prefixes (2 full blocks each)
+    std::vector<int32_t> sys_a, sys_b;
+    for (int i = 0; i < 32; ++i) {
+        sys_a.push_back(1 + (i % 40));
+        sys_b.push_back(50 + (i % 40));
+    }
+    std::vector<int32_t> prompt_a1 = sys_a;
+    prompt_a1.insert(prompt_a1.end(), {10, 11, 12, 13, 14}); // 37 tokens
+    std::vector<int32_t> prompt_a2 = sys_a;
+    prompt_a2.insert(prompt_a2.end(), {20, 21, 22, 23});     // 36 tokens
+    std::vector<int32_t> prompt_b1 = sys_b;
+    prompt_b1.insert(prompt_b1.end(), {30, 31, 32, 33, 34}); // 37 tokens
+
+    std::vector<float> logits_a1_cold(cfg.vocab_size), logits_a1_exact(cfg.vocab_size);
+    std::vector<float> logits_a2_ref(cfg.vocab_size), logits_a2_apc(cfg.vocab_size);
+
+    // Cold reference without APC for prompt_a2
+    {
+        PagedKVCacheManager kv_ref(cfg, total_blocks);
+        CHECK_TRUE(kv_ref.allocate_sequence(99), "ref alloc failed");
+        CHECK_TRUE(model->forward_prefill(99, prompt_a2, 0, kv_ref, logits_a2_ref.data()), "ref prefill failed");
+        kv_ref.free_sequence(99);
+    }
+
+    // 1. Run prompt_a1 -> seals 2 full blocks for sys_a; free -> moves to evictable_lru_
+    CHECK_TRUE(kv.allocate_sequence(1), "seq 1 alloc failed");
+    CHECK_TRUE(kv.match_or_fork_prefix(1, prompt_a1) == 0, "cold match must be 0");
+    CHECK_TRUE(model->forward_prefill(1, prompt_a1, 0, kv, logits_a1_cold.data()), "a1 prefill failed");
+    check_conservation();
+    kv.free_sequence(1);
+    check_conservation();
+    CHECK_TRUE(kv.evictable_blocks() == 2, "expected 2 evictable blocks for sys_a");
+    CHECK_TRUE(kv.used_blocks() == 0, "used_blocks must be 0 after freeing seq 1");
+
+    // 2. Run prompt_a2 -> resurrects both cached blocks of sys_a from LRU!
+    CHECK_TRUE(kv.allocate_sequence(2), "seq 2 alloc failed");
+    const int32_t hit_a2 = kv.match_or_fork_prefix(2, prompt_a2);
+    CHECK_TRUE(hit_a2 == 32, "expected 32-token APC hit for sys_a");
+    CHECK_TRUE(kv.evictable_blocks() == 0 && kv.used_blocks() == 2, "LRU resurrection accounting mismatch");
+    std::vector<int32_t> suffix_a2(prompt_a2.begin() + hit_a2, prompt_a2.end());
+    CHECK_TRUE(model->forward_prefill(2, suffix_a2, hit_a2, kv, logits_a2_apc.data()), "a2 suffix prefill failed");
+    CHECK_TRUE(max_abs_diff(logits_a2_ref.data(), logits_a2_apc.data(), cfg.vocab_size) < 1e-5,
+               "APC resurrected logits != cold reference");
+    check_conservation();
+    kv.free_sequence(2);
+    check_conservation();
+
+    // 3. 100% full-block match boundary: prompt_len == 32 MUST leave >= 1 token for forward logits!
+    CHECK_TRUE(kv.allocate_sequence(3), "seq 3 alloc failed");
+    const int32_t hit_exact = kv.match_or_fork_prefix(3, sys_a);
+    CHECK_TRUE(hit_exact == 16, "exact 2-block prompt must match at most 16 tokens (leave >= 1 for logits)");
+    std::vector<int32_t> rem_exact(sys_a.begin() + hit_exact, sys_a.end());
+    CHECK_TRUE(model->forward_prefill(3, rem_exact, hit_exact, kv, logits_a1_exact.data()), "exact boundary prefill failed");
+    check_conservation();
+    kv.free_sequence(3);
+    check_conservation();
+
+    // 4. Fill remaining pool with sys_b and force LRU eviction of oldest blocks
+    CHECK_TRUE(kv.allocate_sequence(4), "seq 4 alloc failed");
+    CHECK_TRUE(kv.match_or_fork_prefix(4, prompt_b1) == 0, "sys_b should miss initially");
+    CHECK_TRUE(model->forward_prefill(4, prompt_b1, 0, kv, logits_a1_cold.data()), "b1 prefill failed");
+    check_conservation();
+    kv.free_sequence(4);
+    check_conservation();
+    CHECK_TRUE(kv.evictable_blocks() == 4, "expected 4 evictable blocks (sys_a + sys_b)");
+
+    // Allocate a long 100-token unique prompt (7 blocks): 4 free + 3 LRU evicted -> 1 newest block remains
+    std::vector<int32_t> long_u;
+    for (int i = 0; i < 100; ++i) long_u.push_back(90 + (i % 30));
+    CHECK_TRUE(kv.can_allocate_blocks(7), "can_allocate_blocks must include evictable LRU blocks");
+    CHECK_TRUE(kv.allocate_sequence(5), "seq 5 alloc failed");
+    CHECK_TRUE(model->forward_prefill(5, long_u, 0, kv, logits_a1_cold.data()), "long_u prefill failed");
+    check_conservation();
+    CHECK_TRUE(kv.evictable_blocks() == 1, "expected 3 oldest LRU blocks evicted and 1 remaining");
+    CHECK_TRUE(kv.estimate_prefix_match(prompt_a1).matched_blocks == 0,
+               "oldest sys_a prefix must have been evicted before newer sys_b");
+    kv.free_sequence(5);
+    check_conservation();
+
+    // Disabling APC flushes everything back to free_list_
+    kv.set_prefix_caching(false);
+    CHECK_TRUE(kv.evictable_blocks() == 0 && kv.free_blocks() == total_blocks && kv.used_blocks() == 0,
+               "disabling APC must flush LRU back to free_list");
+
+    std::cout << "  [PASS] test_auto_block_hash_prefix_cache_lru\n";
+}
+
+void test_scheduler_chunked_prefill_and_per_request_sampling() {
+    g_tests_run++;
+
+    ModelConfig cfg;
+    cfg.dim = 64;
+    cfg.hidden_dim = 128;
+    cfg.n_layers = 2;
+    cfg.n_heads = 2;
+    cfg.n_kv_heads = 2;
+    cfg.vocab_size = 128;
+    cfg.max_seq_len = 256;
+    cfg.kv_block_size = 16;
+
+    auto model = LlamaModel::create_synthetic(cfg, 10301, BackendType::AVX2_FP32, false);
+    Sampler greedy_sampler(SamplerConfig{0.0f, 0, 1.0f, 42});
+
+    // 1. Chunked Prefill + APC Greedy parity vs serial execution
+    std::vector<int32_t> sys_prefix;
+    for (int i = 0; i < 36; ++i) sys_prefix.push_back(2 + (i % 25));
+
+    std::vector<std::vector<int32_t>> prompts;
+    prompts.push_back({1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23});
+    {
+        auto p = sys_prefix;
+        p.insert(p.end(), {40, 41, 42, 43, 44, 45});
+        prompts.push_back(std::move(p));
+    }
+    {
+        auto p = sys_prefix;
+        p.insert(p.end(), {50, 51, 52, 53});
+        prompts.push_back(std::move(p));
+    }
+    std::vector<int32_t> long_p;
+    for (int i = 0; i < 120; ++i) long_p.push_back(3 + ((i * 7) % 100));
+    prompts.push_back(std::move(long_p));
+    prompts.push_back(sys_prefix);
+
+    std::vector<std::vector<int32_t>> serial_outputs(prompts.size());
+    for (std::size_t i = 0; i < prompts.size(); ++i) {
+        PagedKVCacheManager kv_s(cfg, 32);
+        kv_s.allocate_sequence(1);
+        std::vector<float> logits(cfg.vocab_size);
+        CHECK_TRUE(model->forward_prefill(1, prompts[i], 0, kv_s, logits.data()), "serial prefill failed");
+        int32_t tok = greedy_sampler.sample(logits.data(), cfg.vocab_size);
+        serial_outputs[i].push_back(tok);
+        const int32_t max_new = 12;
+        for (int s = 1; s < max_new; ++s) {
+            const int32_t pos = static_cast<int32_t>(prompts[i].size()) + s - 1;
+            CHECK_TRUE(model->forward_token(1, tok, pos, kv_s, logits.data()), "serial decode failed");
+            tok = greedy_sampler.sample(logits.data(), cfg.vocab_size);
+            serial_outputs[i].push_back(tok);
+        }
+        kv_s.free_sequence(1);
+    }
+
+    {
+        PagedKVCacheManager kv(cfg, 48);
+        kv.set_prefix_caching(true);
+        ContinuousBatchScheduler sched(4, 24);
+        std::vector<InferenceRequest> reqs;
+        for (std::size_t i = 0; i < prompts.size(); ++i) {
+            InferenceRequest r;
+            r.req_id = static_cast<int32_t>(i + 1);
+            r.prompt_tokens = prompts[i];
+            r.max_new_tokens = 12;
+            reqs.push_back(std::move(r));
+        }
+        const BatchRunMetrics m = sched.run_all(std::move(reqs), *model, kv, greedy_sampler);
+        CHECK_TRUE(m.completed_requests == static_cast<int32_t>(prompts.size()), "chunked prefill missing completions");
+        CHECK_TRUE(m.failed_requests == 0, "unexpected failures in chunked prefill");
+        CHECK_TRUE(kv.used_blocks() == 0, "chunked prefill leaked active blocks");
+        CHECK_TRUE(kv.apc_hits() > 0, "expected APC hits across shared sys_prefix requests");
+        for (const auto& r : sched.finished_requests()) {
+            const std::size_t idx = static_cast<std::size_t>(r.req_id - 1);
+            CHECK_TRUE(r.generated_tokens == serial_outputs[idx],
+                       "chunked prefill + APC output diverged from serial greedy");
+        }
+    }
+
+    // 2. Oversized request fast-rejection (no 100k step hang / exception)
+    {
+        PagedKVCacheManager kv_tiny(cfg, 2); // max 32 tokens
+        ContinuousBatchScheduler sched(2, 16);
+        InferenceRequest bad;
+        bad.req_id = 10;
+        bad.prompt_tokens.assign(50, 5); // needs 4 blocks > 2 total
+        bad.max_new_tokens = 4;
+        const BatchRunMetrics m = sched.run_all({bad}, *model, kv_tiny, greedy_sampler);
+        CHECK_TRUE(m.failed_requests == 1 && m.completed_requests == 0 && m.total_steps <= 2,
+                   "oversized request must be fast-rejected");
+    }
+
+    // 3. Per-request sampling isolation (Greedy + two distinct seeded samplers in same batch) + multi-EOS
+    {
+        auto solo_sample = [&](const std::vector<int32_t>& pt, const SamplerConfig& sc, int32_t max_new) {
+            PagedKVCacheManager kv_one(cfg, 32);
+            ContinuousBatchScheduler s_one(1, 0);
+            InferenceRequest r;
+            r.req_id = 1;
+            r.prompt_tokens = pt;
+            r.max_new_tokens = max_new;
+            r.has_sampler_config = true;
+            r.sampler_config = sc;
+            s_one.run_all({r}, *model, kv_one, greedy_sampler);
+            return s_one.finished_requests()[0].generated_tokens;
+        };
+
+        const std::vector<int32_t> p1 = {4, 8, 12, 16, 20};
+        const std::vector<int32_t> p2 = {6, 10, 14, 18, 22, 26};
+        const std::vector<int32_t> p3 = {3, 7, 11, 15, 19, 23, 27};
+        const SamplerConfig sc_g{0.0f, 0, 1.0f, 1};
+        const SamplerConfig sc_1{0.8f, 16, 0.9f, 1001};
+        const SamplerConfig sc_2{0.8f, 16, 0.9f, 2002};
+
+        const auto exp1 = solo_sample(p1, sc_g, 14);
+        const auto exp2 = solo_sample(p2, sc_1, 14);
+        const auto exp3 = solo_sample(p3, sc_2, 14);
+
+        PagedKVCacheManager kv_mix(cfg, 32);
+        ContinuousBatchScheduler sched_mix(4, 0);
+        InferenceRequest r1{1, p1, 14, -1, true, sc_g, {}, {}, -1, -1, 0, 0, 0, false, false, false, std::mt19937{1}, 0};
+        InferenceRequest r2{2, p2, 14, -1, true, sc_1, {}, {}, -1, -1, 0, 0, 0, false, false, false, std::mt19937{1}, 0};
+        InferenceRequest r3{3, p3, 14, -1, true, sc_2, {}, {}, -1, -1, 0, 0, 0, false, false, false, std::mt19937{1}, 0};
+        const int32_t stop_tok = exp1[2];
+        std::size_t expected_stop_len = exp1.size();
+        for (std::size_t i = 0; i < exp1.size(); ++i) {
+            if (exp1[i] == stop_tok) {
+                expected_stop_len = i + 1;
+                break;
+            }
+        }
+        InferenceRequest r4;
+        r4.req_id = 4;
+        r4.prompt_tokens = p1;
+        r4.max_new_tokens = 14;
+        r4.stop_token_ids = {stop_tok}; // stops at first occurrence of stop_tok
+
+        sched_mix.run_all({r1, r2, r3, r4}, *model, kv_mix, greedy_sampler);
+        for (const auto& r : sched_mix.finished_requests()) {
+            if (r.req_id == 1) CHECK_TRUE(r.generated_tokens == exp1, "per-request greedy diverged");
+            if (r.req_id == 2) CHECK_TRUE(r.generated_tokens == exp2, "per-request sampler 1001 RNG contaminated");
+            if (r.req_id == 3) CHECK_TRUE(r.generated_tokens == exp3, "per-request sampler 2002 RNG contaminated");
+            if (r.req_id == 4) CHECK_TRUE(r.generated_tokens.size() == expected_stop_len &&
+                                          r.generated_tokens.back() == stop_tok &&
+                                          r.generated_tokens.size() < exp1.size(),
+                                          "multi-EOS stop_token_ids did not stop");
+        }
+    }
+
+    // 4. Verify long prompt chunking interleaves across multiple steps while decode keeps advancing
+    {
+        PagedKVCacheManager kv_il(cfg, 64);
+        ContinuousBatchScheduler sched_il(4, 32);
+        InferenceRequest d1, d2;
+        d1.req_id = 1; d1.prompt_tokens = {1, 2, 3, 4, 5, 6}; d1.max_new_tokens = 20;
+        d2.req_id = 2; d2.prompt_tokens = {2, 3, 4, 5, 6, 7}; d2.max_new_tokens = 20;
+        sched_il.submit(std::move(d1));
+        sched_il.submit(std::move(d2));
+        sched_il.step(*model, kv_il, greedy_sampler);
+        CHECK_TRUE(sched_il.running_count() == 2, "decode requests should be running");
+
+        InferenceRequest long_r;
+        long_r.req_id = 3;
+        long_r.prompt_tokens.resize(160);
+        for (int i = 0; i < 160; ++i) long_r.prompt_tokens[i] = 1 + (i % 80);
+        long_r.max_new_tokens = 5;
+        sched_il.submit(std::move(long_r));
+
+        int32_t prefill_steps = 0;
+        while (sched_il.has_pending()) {
+            sched_il.step(*model, kv_il, greedy_sampler);
+            if (sched_il.prefilling_count() > 0) prefill_steps++;
+        }
+        CHECK_TRUE(prefill_steps >= 4, "160-token prompt with chunk=32 must span >= 4 prefill steps");
+    }
+
+    std::cout << "  [PASS] test_scheduler_chunked_prefill_and_per_request_sampling\n";
+}
+
+void test_batch_scheduler_zero_heap_alloc() {
+    g_tests_run++;
+
+    ModelConfig cfg;
+    cfg.dim = 128;
+    cfg.hidden_dim = 256;
+    cfg.n_layers = 2;
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 2;
+    cfg.vocab_size = 256;
+    cfg.max_seq_len = 256;
+    cfg.kv_block_size = 16;
+
+    auto model = LlamaModel::create_synthetic(cfg, 10401, BackendType::AVX2_FP32, true);
+
+    const std::vector<std::pair<BackendType, KVDType>> modes = {
+        {BackendType::AVX2_FP32, KVDType::FP32},
+        {BackendType::AVX2_INT8, KVDType::FP16},
+    };
+
+    for (const auto& mode : modes) {
+        model->set_backend(mode.first);
+        ModelConfig kv_cfg = cfg;
+        kv_cfg.kv_dtype = mode.second;
+        PagedKVCacheManager kv(kv_cfg, 64);
+        kv.set_prefix_caching(true);
+
+        ContinuousBatchScheduler sched(4, 0);
+        Sampler sampler(SamplerConfig{0.0f, 32, 0.9f, 42}, cfg.vocab_size);
+        sampler.reserve_workspace(cfg.vocab_size);
+
+        for (int b = 0; b < 4; ++b) {
+            InferenceRequest r;
+            r.req_id = b + 1;
+            r.prompt_tokens = {1 + b, 5 + b, 9 + b, 13 + b, 17 + b, 21 + b, 25 + b, 29 + b};
+            r.max_new_tokens = 48;
+            r.has_sampler_config = true;
+            r.sampler_config = (b % 2 == 0)
+                ? SamplerConfig{0.0f, 0, 1.0f, static_cast<uint32_t>(100 + b)}
+                : SamplerConfig{0.8f, 32, 0.9f, static_cast<uint32_t>(200 + b)};
+            sched.submit(std::move(r));
+        }
+
+        // Warm up: admit all 4 into running_ and run 1 batched decode step to initialize OpenMP/logits_buf_
+        sched.step(*model, kv, sampler);
+        sched.step(*model, kv, sampler);
+        CHECK_TRUE(sched.running_count() == 4 && sched.waiting_count() == 0 && sched.prefilling_count() == 0,
+                   "all 4 requests must be in steady-state running_");
+
+        g_heap_alloc_count.store(0, std::memory_order_release);
+        g_track_allocs.store(true, std::memory_order_release);
+        for (int step = 0; step < 32; ++step) {
+            sched.step(*model, kv, sampler);
+        }
+        g_track_allocs.store(false, std::memory_order_release);
+        const std::size_t allocs = g_heap_alloc_count.load(std::memory_order_acquire);
+        CHECK_TRUE(allocs == 0,
+                   std::string("batch scheduler non-zero heap allocs (")
+                   + backend_name(mode.first) + ", " + kv_dtype_name(mode.second)
+                   + "): " + std::to_string(allocs));
+
+        while (sched.has_pending()) {
+            sched.step(*model, kv, sampler);
+        }
+        CHECK_TRUE(kv.used_blocks() == 0, "batch zero-alloc test leaked active blocks");
+    }
+
+    std::cout << "  [PASS] test_batch_scheduler_zero_heap_alloc (32 steps x B=4 x 2 modes = 0 heap allocs)\n";
+}
+
 } // namespace
 
 int main() {
@@ -1286,6 +1771,10 @@ int main() {
     test_paged_kv_telemetry_conservation();
     test_batched_decode_and_scheduler_parity();
     test_llama3_rope_and_tokenizer_profile();
+    test_online_softmax_and_fp16_kv_cache();
+    test_auto_block_hash_prefix_cache_lru();
+    test_scheduler_chunked_prefill_and_per_request_sampling();
+    test_batch_scheduler_zero_heap_alloc();
 
     std::cout << "\nSummary: " << (g_tests_run - g_tests_failed) << "/" << g_tests_run << " test suites passed.\n";
     return (g_tests_failed == 0) ? 0 : 1;

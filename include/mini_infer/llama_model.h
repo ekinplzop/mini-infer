@@ -139,6 +139,19 @@ public:
         float* logits_out,
         const std::string& dump_dir = "");
 
+    /**
+     * Runs prefill over a raw slice [tokens, tokens + num_tokens) starting at `start_pos`.
+     * Allows scheduling-level chunked prefill to skip expensive lm_head projection on non-final chunks.
+     */
+    bool forward_prefill_slice(
+        int32_t seq_id,
+        const int32_t* tokens,
+        int32_t num_tokens,
+        int32_t start_pos,
+        PagedKVCacheManager& kv_cache,
+        float* logits_out,
+        bool compute_logits = true);
+
     std::size_t weight_fp32_bytes() const noexcept;
     std::size_t weight_int8_bytes() const noexcept;
     std::size_t arena_peak_bytes() const noexcept { return arena_.peak_bytes(); }

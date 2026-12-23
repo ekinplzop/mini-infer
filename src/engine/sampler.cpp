@@ -23,11 +23,26 @@ void Sampler::reserve(int32_t vocab_size) {
     }
 }
 
+void Sampler::reserve_workspace(int32_t max_entries) {
+    if (max_entries <= 0) return;
+    if (workspace_.capacity() < static_cast<std::size_t>(max_entries)) {
+        workspace_.reserve(static_cast<std::size_t>(max_entries));
+    }
+}
+
 int32_t Sampler::sample(const float* logits, int32_t vocab_size) {
+    return sample_with_config(logits, vocab_size, cfg_, rng_);
+}
+
+int32_t Sampler::sample_with_config(
+    const float* logits,
+    int32_t vocab_size,
+    const SamplerConfig& cfg,
+    std::mt19937& rng) {
     if (vocab_size <= 0) {
         return 0;
     }
-    if (cfg_.temperature <= 0.0f) {
+    if (cfg.temperature <= 0.0f) {
         int32_t best_id = 0;
         float best_val = logits[0];
         for (int32_t i = 1; i < vocab_size; ++i) {
@@ -39,7 +54,7 @@ int32_t Sampler::sample(const float* logits, int32_t vocab_size) {
         return best_id;
     }
 
-    const bool use_topk_heap = (cfg_.top_k > 0 && cfg_.top_k < vocab_size);
+    const bool use_topk_heap = (cfg.top_k > 0 && cfg.top_k < vocab_size);
     const auto desc_cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
         if (a.first != b.first) return a.first > b.first;
         return a.second < b.second;
@@ -48,7 +63,7 @@ int32_t Sampler::sample(const float* logits, int32_t vocab_size) {
     int32_t k = vocab_size;
     if (use_topk_heap) {
         // Maintain a min-heap of size k on raw logits (exp is monotonic) -> avoids O(V) exp() calls!
-        k = cfg_.top_k;
+        k = cfg.top_k;
         workspace_.resize(static_cast<std::size_t>(k));
         for (int32_t i = 0; i < k; ++i) {
             workspace_[i] = {logits[i], i};
@@ -75,7 +90,7 @@ int32_t Sampler::sample(const float* logits, int32_t vocab_size) {
     }
 
     const float max_logit = workspace_[0].first;
-    const float inv_temp = 1.0f / cfg_.temperature;
+    const float inv_temp = 1.0f / cfg.temperature;
 
     double sum = 0.0;
     for (int32_t i = 0; i < k; ++i) {
@@ -93,11 +108,11 @@ int32_t Sampler::sample(const float* logits, int32_t vocab_size) {
 
     // Top-P (Nucleus) filtering
     int32_t active = k;
-    if (cfg_.top_p > 0.0f && cfg_.top_p < 1.0f) {
+    if (cfg.top_p > 0.0f && cfg.top_p < 1.0f) {
         float cum = 0.0f;
         for (int32_t i = 0; i < k; ++i) {
             cum += workspace_[i].first;
-            if (cum >= cfg_.top_p) {
+            if (cum >= cfg.top_p) {
                 active = i + 1;
                 break;
             }
@@ -115,7 +130,7 @@ int32_t Sampler::sample(const float* logits, int32_t vocab_size) {
     }
 
     std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    const float r = dist(rng_);
+    const float r = dist(rng);
     float cdf = 0.0f;
     for (int32_t i = 0; i < active; ++i) {
         cdf += workspace_[i].first;

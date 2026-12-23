@@ -2,19 +2,168 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <stdexcept>
 
 namespace mini_infer {
 
-ContinuousBatchScheduler::ContinuousBatchScheduler(int32_t max_num_seqs)
-    : max_num_seqs_(std::max<int32_t>(1, max_num_seqs)) {}
+ContinuousBatchScheduler::ContinuousBatchScheduler(
+    int32_t max_num_seqs,
+    int32_t max_prefill_tokens_per_step)
+    : max_num_seqs_(std::max<int32_t>(1, max_num_seqs)),
+      max_prefill_tokens_per_step_(max_prefill_tokens_per_step > 0 ? max_prefill_tokens_per_step : 0) {
+    const std::size_t cap = static_cast<std::size_t>(max_num_seqs_);
+    prefilling_.reserve(cap);
+    running_.reserve(cap);
+    finished_.reserve(cap * 4);
+    batch_seq_ids_.reserve(cap);
+    batch_tokens_.reserve(cap);
+    batch_positions_.reserve(cap);
+}
 
 void ContinuousBatchScheduler::submit(InferenceRequest req) {
+    if (req.max_new_tokens > 0) {
+        req.generated_tokens.reserve(static_cast<std::size_t>(req.max_new_tokens));
+    }
+    if (req.has_sampler_config && !req.rng_initialized) {
+        req.rng.seed(req.sampler_config.seed);
+        req.rng_initialized = true;
+    }
+    req.prefill_pos = 0;
+    req.finished = false;
+    req.failed = false;
     waiting_.push_back(std::move(req));
 }
 
 bool ContinuousBatchScheduler::has_pending() const noexcept {
-    return !waiting_.empty() || !running_.empty();
+    return !waiting_.empty() || !prefilling_.empty() || !running_.empty();
+}
+
+bool ContinuousBatchScheduler::is_stop_token(const InferenceRequest& req, int32_t tok) const noexcept {
+    if (req.eos_token_id >= 0 && tok == req.eos_token_id) {
+        return true;
+    }
+    for (int32_t s : req.stop_token_ids) {
+        if (tok == s) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int32_t ContinuousBatchScheduler::sample_for_request(
+    InferenceRequest& req,
+    const float* logits,
+    int32_t vocab_size,
+    Sampler& default_sampler) {
+    if (req.has_sampler_config) {
+        if (!req.rng_initialized) {
+            req.rng.seed(req.sampler_config.seed);
+            req.rng_initialized = true;
+        }
+        return default_sampler.sample_with_config(logits, vocab_size, req.sampler_config, req.rng);
+    }
+    return default_sampler.sample(logits, vocab_size);
+}
+
+int32_t ContinuousBatchScheduler::extra_blocks_for_chunk(
+    const PagedKVCacheManager& kv_cache,
+    int32_t seq_id,
+    int32_t start_pos,
+    int32_t chunk_len) const {
+    if (chunk_len <= 0) {
+        return 0;
+    }
+    const int32_t blk_sz = kv_cache.block_size();
+    const int32_t blocks_before = (start_pos + blk_sz - 1) / blk_sz;
+    const int32_t blocks_after = (start_pos + chunk_len + blk_sz - 1) / blk_sz;
+    int32_t needed = std::max<int32_t>(0, blocks_after - blocks_before);
+    // Account for potential CoW isolation if appending into a shared partial tail block
+    if (start_pos % blk_sz != 0 && kv_cache.has_sequence(seq_id)) {
+        const auto& tbl = kv_cache.get_table(seq_id);
+        if (!tbl.block_ids.empty() && kv_cache.block_ref_count(tbl.block_ids.back()) > 1) {
+            needed += 1;
+        }
+    }
+    return needed;
+}
+
+bool ContinuousBatchScheduler::advance_prefilling_front(
+    LlamaModel& model,
+    PagedKVCacheManager& kv_cache,
+    Sampler& sampler,
+    int32_t vocab_size,
+    int32_t& prefill_budget) {
+    if (prefilling_.empty() || prefill_budget <= 0) {
+        return false;
+    }
+
+    InferenceRequest& req = prefilling_.front();
+    const int32_t total_len = static_cast<int32_t>(req.prompt_tokens.size() + req.generated_tokens.size());
+    const int32_t rem = total_len - req.prefill_pos;
+    if (rem <= 0) {
+        kv_cache.free_sequence(req.req_id);
+        req.finished = true;
+        req.failed = true;
+        req.finish_step = current_step_;
+        finished_.push_back(std::move(req));
+        prefilling_.erase(prefilling_.begin());
+        return true;
+    }
+
+    const int32_t chunk_len = std::min<int32_t>(rem, prefill_budget);
+    const int32_t blocks_needed = extra_blocks_for_chunk(kv_cache, req.req_id, req.prefill_pos, chunk_len);
+    if (!kv_cache.can_allocate_blocks(blocks_needed)) {
+        return false;
+    }
+
+    scratch_prefix_.clear();
+    scratch_prefix_.insert(scratch_prefix_.end(), req.prompt_tokens.begin(), req.prompt_tokens.end());
+    scratch_prefix_.insert(scratch_prefix_.end(), req.generated_tokens.begin(), req.generated_tokens.end());
+
+    const bool is_last_chunk = (req.prefill_pos + chunk_len == total_len);
+    const bool ok = model.forward_prefill_slice(
+        req.req_id,
+        scratch_prefix_.data() + req.prefill_pos,
+        chunk_len,
+        req.prefill_pos,
+        kv_cache,
+        logits_buf_.data(),
+        is_last_chunk);
+
+    if (!ok) {
+        kv_cache.free_sequence(req.req_id);
+        req.finished = true;
+        req.failed = true;
+        req.finish_step = current_step_;
+        finished_.push_back(std::move(req));
+        prefilling_.erase(prefilling_.begin());
+        return true;
+    }
+
+    req.prefill_pos += chunk_len;
+    prefill_budget -= chunk_len;
+
+    if (is_last_chunk) {
+        const int32_t next_tok = sample_for_request(req, logits_buf_.data(), vocab_size, sampler);
+        req.generated_tokens.push_back(next_tok);
+        if (req.first_token_step < 0) {
+            req.first_token_step = current_step_;
+        }
+
+        const bool hit_eos = is_stop_token(req, next_tok);
+        const bool hit_max = (static_cast<int32_t>(req.generated_tokens.size()) >= req.max_new_tokens);
+        if (hit_eos || hit_max) {
+            kv_cache.free_sequence(req.req_id);
+            req.finished = true;
+            req.finish_step = current_step_;
+            finished_.push_back(std::move(req));
+        } else {
+            running_.push_back(std::move(req));
+        }
+        prefilling_.erase(prefilling_.begin());
+    }
+    return true;
 }
 
 bool ContinuousBatchScheduler::register_shared_prefix(
@@ -77,10 +226,22 @@ void ContinuousBatchScheduler::step(LlamaModel& model, PagedKVCacheManager& kv_c
     };
 
     while (!running_.empty() && !kv_cache.can_allocate_blocks(total_decode_blocks_needed())) {
+        // Free in-flight prefilling request first before preempting active decoding sequences
+        if (!prefilling_.empty()) {
+            InferenceRequest victim = std::move(prefilling_.back());
+            prefilling_.pop_back();
+            kv_cache.free_sequence(victim.req_id);
+            victim.prefill_pos = 0;
+            victim.preemptions += 1;
+            total_preemptions_ += 1;
+            waiting_.push_front(std::move(victim));
+            continue;
+        }
         // Preempt most recently admitted (tail) sequence using recompute strategy
         InferenceRequest victim = std::move(running_.back());
         running_.pop_back();
         kv_cache.free_sequence(victim.req_id);
+        victim.prefill_pos = 0;
         victim.preemptions += 1;
         total_preemptions_ += 1;
         waiting_.push_front(std::move(victim));
@@ -92,37 +253,38 @@ void ContinuousBatchScheduler::step(LlamaModel& model, PagedKVCacheManager& kv_c
             logits_buf_.resize(static_cast<std::size_t>(B) * vocab_size);
         }
 
-        std::vector<int32_t> batch_seq_ids(B);
-        std::vector<int32_t> batch_tokens(B);
-        std::vector<int32_t> batch_positions(B);
+        batch_seq_ids_.clear();
+        batch_tokens_.clear();
+        batch_positions_.clear();
         for (int32_t b = 0; b < B; ++b) {
             const InferenceRequest& req = running_[b];
-            batch_seq_ids[b] = req.req_id;
-            batch_tokens[b] = req.generated_tokens.back();
-            batch_positions[b] =
-                static_cast<int32_t>(req.prompt_tokens.size() + req.generated_tokens.size()) - 1;
+            batch_seq_ids_.push_back(req.req_id);
+            batch_tokens_.push_back(req.generated_tokens.back());
+            batch_positions_.push_back(
+                static_cast<int32_t>(req.prompt_tokens.size() + req.generated_tokens.size()) - 1);
         }
 
         const bool ok = model.forward_batch_decode(
-            batch_seq_ids, batch_tokens, batch_positions, kv_cache, logits_buf_.data());
+            batch_seq_ids_, batch_tokens_, batch_positions_, kv_cache, logits_buf_.data());
 
-        std::vector<InferenceRequest> surviving;
-        surviving.reserve(B);
+        // In-place compaction keeps running_ zero-allocation in steady state
+        std::size_t keep = 0;
         for (int32_t b = 0; b < B; ++b) {
             InferenceRequest& req = running_[b];
             if (!ok) {
                 kv_cache.free_sequence(req.req_id);
                 req.finished = true;
+                req.failed = true;
                 req.finish_step = current_step_;
                 finished_.push_back(std::move(req));
                 continue;
             }
 
             const float* req_logits = logits_buf_.data() + static_cast<std::size_t>(b) * vocab_size;
-            const int32_t next_tok = sampler.sample(req_logits, vocab_size);
+            const int32_t next_tok = sample_for_request(req, req_logits, vocab_size, sampler);
             req.generated_tokens.push_back(next_tok);
 
-            const bool hit_eos = (req.eos_token_id >= 0 && next_tok == req.eos_token_id);
+            const bool hit_eos = is_stop_token(req, next_tok);
             const bool hit_max = (static_cast<int32_t>(req.generated_tokens.size()) >= req.max_new_tokens);
             if (hit_eos || hit_max) {
                 kv_cache.free_sequence(req.req_id);
@@ -130,78 +292,127 @@ void ContinuousBatchScheduler::step(LlamaModel& model, PagedKVCacheManager& kv_c
                 req.finish_step = current_step_;
                 finished_.push_back(std::move(req));
             } else {
-                surviving.push_back(std::move(req));
+                if (keep != static_cast<std::size_t>(b)) {
+                    running_[keep] = std::move(req);
+                }
+                keep += 1;
             }
         }
-        running_ = std::move(surviving);
+        running_.resize(keep);
     }
 
-    // 2. Admission + Prefill phase for waiting requests (with Prefix Sharing fork when eligible)
-    while (static_cast<int32_t>(running_.size()) < max_num_seqs_ && !waiting_.empty()) {
+    // 2. Token-budgeted Chunked Prefill & Admission phase
+    int32_t prefill_budget = (max_prefill_tokens_per_step_ > 0)
+        ? max_prefill_tokens_per_step_
+        : std::numeric_limits<int32_t>::max();
+
+    // Continue any in-flight chunked prefill request first (FCFS)
+    while (!prefilling_.empty() && prefill_budget > 0) {
+        if (!advance_prefilling_front(model, kv_cache, sampler, vocab_size, prefill_budget)) {
+            break;
+        }
+    }
+
+    // Admit new waiting requests within concurrency & prefill token budget
+    while (static_cast<int32_t>(running_.size() + prefilling_.size()) < max_num_seqs_ &&
+           prefill_budget > 0 && !waiting_.empty()) {
         InferenceRequest& front = waiting_.front();
-        const int32_t prefix_len =
+        const int32_t total_len =
             static_cast<int32_t>(front.prompt_tokens.size() + front.generated_tokens.size());
+        const int32_t total_blocks_needed = (total_len + blk_sz - 1) / blk_sz;
+
+        // Fast-reject invalid or oversized requests that can never fit even on an empty cache
+        if (total_len <= 0 || total_len >= model.config().max_seq_len ||
+            total_blocks_needed > kv_cache.total_blocks()) {
+            InferenceRequest bad = std::move(front);
+            waiting_.pop_front();
+            bad.finished = true;
+            bad.failed = true;
+            bad.finish_step = current_step_;
+            finished_.push_back(std::move(bad));
+            continue;
+        }
 
         const int32_t shared_len = static_cast<int32_t>(shared_prefix_tokens_.size());
         bool can_fork_prefix = false;
         if (has_shared_prefix_ && kv_cache.has_sequence(prefix_seq_id_) &&
-            shared_len > 0 && prefix_len > shared_len &&
+            shared_len > 0 && total_len > shared_len &&
             static_cast<int32_t>(front.prompt_tokens.size()) >= shared_len &&
             std::equal(shared_prefix_tokens_.begin(), shared_prefix_tokens_.end(), front.prompt_tokens.begin())) {
             can_fork_prefix = true;
         }
 
-        const int32_t blocks_needed = can_fork_prefix
-            ? std::max<int32_t>(0, ((prefix_len + blk_sz - 1) / blk_sz) - (shared_len / blk_sz))
-            : std::max<int32_t>(1, (prefix_len + blk_sz - 1) / blk_sz);
+        int32_t admission_blocks_needed = 0;
+        bool use_apc = false;
+        if (can_fork_prefix) {
+            const int32_t shared_full = shared_len / blk_sz;
+            if (max_prefill_tokens_per_step_ > 0) {
+                const int32_t first_chunk = std::min<int32_t>(total_len - shared_len, prefill_budget);
+                const int32_t after_first = (shared_len + first_chunk + blk_sz - 1) / blk_sz;
+                admission_blocks_needed = std::max<int32_t>(0, after_first - shared_full) +
+                                          ((shared_len % blk_sz != 0) ? 1 : 0);
+            } else {
+                admission_blocks_needed = std::max<int32_t>(0, total_blocks_needed - shared_full);
+            }
+        } else if (kv_cache.prefix_caching_enabled()) {
+            use_apc = true;
+            scratch_prefix_.clear();
+            scratch_prefix_.insert(scratch_prefix_.end(), front.prompt_tokens.begin(), front.prompt_tokens.end());
+            scratch_prefix_.insert(scratch_prefix_.end(), front.generated_tokens.begin(), front.generated_tokens.end());
+            const PrefixMatchEstimate est = kv_cache.estimate_prefix_match(scratch_prefix_);
+            const int32_t matched_len = est.matched_blocks * blk_sz;
+            if (max_prefill_tokens_per_step_ > 0) {
+                const int32_t first_chunk = std::min<int32_t>(total_len - matched_len, prefill_budget);
+                const int32_t after_first = (matched_len + first_chunk + blk_sz - 1) / blk_sz;
+                admission_blocks_needed = std::max<int32_t>(0, after_first - est.matched_blocks) +
+                                          est.evictable_hit_blocks;
+            } else {
+                admission_blocks_needed = std::max<int32_t>(0, total_blocks_needed - est.matched_blocks) +
+                                          est.evictable_hit_blocks;
+            }
+        } else {
+            if (max_prefill_tokens_per_step_ > 0) {
+                const int32_t first_chunk = std::min<int32_t>(total_len, prefill_budget);
+                admission_blocks_needed = std::max<int32_t>(1, (first_chunk + blk_sz - 1) / blk_sz);
+            } else {
+                admission_blocks_needed = std::max<int32_t>(1, total_blocks_needed);
+            }
+        }
 
-        if (!kv_cache.can_allocate_blocks(blocks_needed)) {
+        if (!kv_cache.can_allocate_blocks(admission_blocks_needed)) {
             break;
         }
 
         InferenceRequest req = std::move(front);
         waiting_.pop_front();
+        req.prefill_pos = 0;
 
-        std::vector<int32_t> full_prefix;
-        full_prefix.reserve(prefix_len);
-        full_prefix.insert(full_prefix.end(), req.prompt_tokens.begin(), req.prompt_tokens.end());
-        full_prefix.insert(full_prefix.end(), req.generated_tokens.begin(), req.generated_tokens.end());
-
-        bool prefill_ok = false;
+        bool attached = false;
         if (can_fork_prefix && kv_cache.fork_sequence(prefix_seq_id_, req.req_id)) {
-            std::vector<int32_t> delta_tokens(full_prefix.begin() + shared_len, full_prefix.end());
-            prefill_ok = model.forward_prefill(
-                req.req_id, delta_tokens, shared_len, kv_cache, logits_buf_.data());
-        } else {
+            req.prefill_pos = shared_len;
+            attached = true;
+        } else if (use_apc) {
             kv_cache.allocate_sequence(req.req_id);
-            prefill_ok = model.forward_prefill(
-                req.req_id, full_prefix, 0, kv_cache, logits_buf_.data());
+            scratch_prefix_.clear();
+            scratch_prefix_.insert(scratch_prefix_.end(), req.prompt_tokens.begin(), req.prompt_tokens.end());
+            scratch_prefix_.insert(scratch_prefix_.end(), req.generated_tokens.begin(), req.generated_tokens.end());
+            req.prefill_pos = kv_cache.match_or_fork_prefix(req.req_id, scratch_prefix_);
+            attached = true;
+        } else {
+            attached = kv_cache.allocate_sequence(req.req_id);
         }
 
-        if (!prefill_ok) {
+        if (!attached) {
             kv_cache.free_sequence(req.req_id);
             req.finished = true;
+            req.failed = true;
             req.finish_step = current_step_;
             finished_.push_back(std::move(req));
             continue;
         }
 
-        const int32_t next_tok = sampler.sample(logits_buf_.data(), vocab_size);
-        req.generated_tokens.push_back(next_tok);
-        if (req.first_token_step < 0) {
-            req.first_token_step = current_step_;
-        }
-
-        const bool hit_eos = (req.eos_token_id >= 0 && next_tok == req.eos_token_id);
-        const bool hit_max = (static_cast<int32_t>(req.generated_tokens.size()) >= req.max_new_tokens);
-        if (hit_eos || hit_max) {
-            kv_cache.free_sequence(req.req_id);
-            req.finished = true;
-            req.finish_step = current_step_;
-            finished_.push_back(std::move(req));
-        } else {
-            running_.push_back(std::move(req));
-        }
+        prefilling_.push_back(std::move(req));
+        advance_prefilling_front(model, kv_cache, sampler, vocab_size, prefill_budget);
     }
 
     current_step_ += 1;
@@ -212,35 +423,53 @@ BatchRunMetrics ContinuousBatchScheduler::run_all(
     LlamaModel& model,
     PagedKVCacheManager& kv_cache,
     Sampler& sampler) {
-    sampler.reserve(model.config().vocab_size);
+    const int32_t vocab_size = model.config().vocab_size;
+    sampler.reserve(vocab_size);
+    int32_t max_sampling_entries = 0;
+    for (const auto& r : requests) {
+        if (r.has_sampler_config && r.sampler_config.temperature > 0.0f) {
+            const int32_t needed = (r.sampler_config.top_k > 0 && r.sampler_config.top_k < vocab_size)
+                ? r.sampler_config.top_k
+                : vocab_size;
+            max_sampling_entries = std::max(max_sampling_entries, needed);
+        }
+    }
+    if (max_sampling_entries > 0) {
+        sampler.reserve_workspace(max_sampling_entries);
+    }
+
     waiting_.clear();
+    prefilling_.clear();
     running_.clear();
     finished_.clear();
+    finished_.reserve(requests.size());
     current_step_ = 0;
     total_preemptions_ = 0;
 
     for (auto& r : requests) {
-        waiting_.push_back(std::move(r));
+        submit(std::move(r));
     }
 
     const auto t_start = std::chrono::steady_clock::now();
     std::vector<double> step_end_ms;
     int32_t peak_used = 0;
     int32_t peak_saved = 0;
+    int32_t peak_evictable = 0;
     double  peak_util = 0.0;
 
     while (has_pending()) {
         step(model, kv_cache, sampler);
         const KVTelemetry kv_tel = kv_cache.telemetry();
-        peak_used  = std::max(peak_used, kv_tel.used_blocks);
-        peak_saved = std::max(peak_saved, kv_tel.prefix_sharing_saved_blocks);
-        peak_util  = std::max(peak_util, kv_tel.physical_utilization);
+        peak_used      = std::max(peak_used, kv_tel.used_blocks);
+        peak_saved     = std::max(peak_saved, kv_tel.prefix_sharing_saved_blocks);
+        peak_evictable = std::max(peak_evictable, kv_tel.evictable_blocks);
+        peak_util      = std::max(peak_util, kv_tel.physical_utilization);
 
         const double ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_start).count();
         step_end_ms.push_back(ms);
 
-        // Safety guard against impossible single-request OOM loops
+        // Safety guard against impossible loops
         if (current_step_ > 100000) {
             throw std::runtime_error("ContinuousBatchScheduler exceeded max step guard");
         }
@@ -250,17 +479,22 @@ BatchRunMetrics ContinuousBatchScheduler::run_all(
         std::chrono::steady_clock::now() - t_start).count();
 
     BatchRunMetrics m{};
-    m.completed_requests = static_cast<int32_t>(finished_.size());
     m.total_steps = current_step_;
     m.total_preemptions = total_preemptions_;
     m.peak_used_blocks = peak_used;
     m.peak_saved_blocks = peak_saved;
+    m.peak_evictable_blocks = peak_evictable;
     m.peak_physical_utilization = peak_util;
     m.elapsed_ms = total_ms;
 
     double sum_ttft = 0.0;
     double sum_lat  = 0.0;
     for (auto& r : finished_) {
+        if (r.failed) {
+            m.failed_requests += 1;
+            continue;
+        }
+        m.completed_requests += 1;
         m.total_generated_tokens += static_cast<int32_t>(r.generated_tokens.size());
         if (r.first_token_step >= 0 && r.first_token_step < static_cast<int32_t>(step_end_ms.size())) {
             r.ttft_ms = step_end_ms[r.first_token_step];

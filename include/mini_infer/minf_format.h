@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mini_infer/config.h"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -68,14 +69,28 @@ struct MinfTensorEntry {
 static_assert(sizeof(MinfHeader) == 64, "MinfHeader must be exactly 64 bytes");
 static_assert(sizeof(MinfTensorEntry) == 128, "MinfTensorEntry must be exactly 128 bytes");
 
+namespace detail {
+
+constexpr std::array<uint32_t, 256> make_crc32_table() noexcept {
+    std::array<uint32_t, 256> tbl{};
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; ++b) {
+            c = (c & 1u) ? ((c >> 1) ^ 0xEDB88320u) : (c >> 1);
+        }
+        tbl[i] = c;
+    }
+    return tbl;
+}
+
+inline constexpr std::array<uint32_t, 256> kCrc32Table = make_crc32_table();
+
+} // namespace detail
+
 inline uint32_t compute_crc32(const uint8_t* data, std::size_t len) noexcept {
     uint32_t crc = 0xFFFFFFFFu;
     for (std::size_t i = 0; i < len; ++i) {
-        crc ^= static_cast<uint32_t>(data[i]);
-        for (int b = 0; b < 8; ++b) {
-            const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u));
-            crc = (crc >> 1) ^ (0xEDB88320u & mask);
-        }
+        crc = detail::kCrc32Table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
     }
     return ~crc;
 }

@@ -791,6 +791,9 @@ bool LlamaModel::forward_token(
     }
 
     linear_vec(logits_out, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, xb, cfg_.vocab_size, dim);
+    if (kv_cache.prefix_caching_enabled()) {
+        kv_cache.commit_tokens_for_apc(seq_id, &token, 1);
+    }
     return true;
 }
 
@@ -957,6 +960,11 @@ bool LlamaModel::forward_batch_decode(
     }
 
     linear_mat(logits_out, XB, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, B, cfg_.vocab_size, dim);
+    if (kv_cache.prefix_caching_enabled()) {
+        for (int32_t b = 0; b < B; ++b) {
+            kv_cache.commit_tokens_for_apc(seq_ids[b], &tokens[b], 1);
+        }
+    }
     return true;
 }
 
@@ -983,21 +991,48 @@ bool LlamaModel::forward_prefill(
         std::filesystem::create_directories(dump_dir);
     }
 
+    return forward_prefill_slice(
+        seq_id,
+        tokens.data(),
+        static_cast<int32_t>(tokens.size()),
+        start_pos,
+        kv_cache,
+        logits_out,
+        true);
+}
+
+bool LlamaModel::forward_prefill_slice(
+    int32_t seq_id,
+    const int32_t* tokens,
+    int32_t num_tokens,
+    int32_t start_pos,
+    PagedKVCacheManager& kv_cache,
+    float* logits_out,
+    bool compute_logits) {
+    if (!tokens || num_tokens <= 0) {
+        return false;
+    }
+    if (num_tokens == 1 && compute_logits) {
+        return forward_token(seq_id, tokens[0], start_pos, kv_cache, logits_out);
+    }
+    if (start_pos < 0 || start_pos + num_tokens > cfg_.max_seq_len) {
+        return false;
+    }
+
     int32_t processed = 0;
-    while (processed < total) {
-        const int32_t chunk_len = std::min<int32_t>(kPrefillChunkSize, total - processed);
-        const bool is_last = (processed + chunk_len == total);
-        const bool append_dump = (processed > 0);
+    while (processed < num_tokens) {
+        const int32_t chunk_len = std::min<int32_t>(kPrefillChunkSize, num_tokens - processed);
+        const bool is_last = (processed + chunk_len == num_tokens);
         if (!forward_prefill_chunk(
                 seq_id,
-                tokens.data() + processed,
+                tokens + processed,
                 chunk_len,
                 start_pos + processed,
                 kv_cache,
                 logits_out,
-                is_last,
-                dump_dir,
-                append_dump)) {
+                compute_logits && is_last,
+                "",
+                false)) {
             return false;
         }
         processed += chunk_len;
@@ -1020,8 +1055,18 @@ bool LlamaModel::forward_prefill_chunk(
     }
     const bool do_dump = !dump_dir.empty();
 
-    std::vector<int32_t> slot_blks(M);
-    std::vector<int32_t> slot_offs(M);
+    int32_t stack_blks[kPrefillChunkSize];
+    int32_t stack_offs[kPrefillChunkSize];
+    std::vector<int32_t> heap_blks;
+    std::vector<int32_t> heap_offs;
+    int32_t* slot_blks = stack_blks;
+    int32_t* slot_offs = stack_offs;
+    if (M > kPrefillChunkSize) {
+        heap_blks.resize(M);
+        heap_offs.resize(M);
+        slot_blks = heap_blks.data();
+        slot_offs = heap_offs.data();
+    }
     for (int32_t m = 0; m < M; ++m) {
         if (tokens[m] < 0 || tokens[m] >= cfg_.vocab_size) {
             return false;
@@ -1149,6 +1194,9 @@ bool LlamaModel::forward_prefill_chunk(
             linear_vec(logits_out, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, last_xb, cfg_.vocab_size, dim);
             write_bin_file(dump_dir + "/logits.bin", logits_out, static_cast<std::size_t>(cfg_.vocab_size), false);
         }
+        if (kv_cache.prefix_caching_enabled()) {
+            kv_cache.commit_tokens_for_apc(seq_id, tokens, M);
+        }
         return true;
     }
 
@@ -1161,6 +1209,9 @@ bool LlamaModel::forward_prefill_chunk(
             rmsnorm_naive(last_xb, last_x, final_norm_, dim, cfg_.rms_norm_eps);
         }
         linear_vec(logits_out, lm_head_, has_q8_ ? &lm_head_q8_ : nullptr, last_xb, cfg_.vocab_size, dim);
+    }
+    if (kv_cache.prefix_caching_enabled()) {
+        kv_cache.commit_tokens_for_apc(seq_id, tokens, M);
     }
     return true;
 }

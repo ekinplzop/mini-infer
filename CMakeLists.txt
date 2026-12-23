@@ -37,9 +37,9 @@ else()
         -Wall -Wextra -Wpedantic
         $<$<BOOL:${MINI_INFER_WERROR}>:-Werror>
         $<$<BOOL:${MINGW}>:-Wa,-muse-unaligned-vector-move>
-        $<$<CONFIG:Release>:-O3 -mavx2 -mfma>
-        $<$<CONFIG:RelWithDebInfo>:-O2 -mavx2 -mfma>
-        $<$<CONFIG:Debug>:-O0 -g -mavx2 -mfma>
+        $<$<CONFIG:Release>:-O3 -mavx2 -mfma -mf16c>
+        $<$<CONFIG:RelWithDebInfo>:-O2 -mavx2 -mfma -mf16c>
+        $<$<CONFIG:Debug>:-O0 -g -mavx2 -mfma -mf16c>
     )
 endif()
 
@@ -56,3 +56,6 @@ target_link_libraries(mini_infer_bench PRIVATE mini_infer_core)
 
 add_executable(mini_infer_phase6 benchmarks/bench_phase6.cpp)
 target_link_libraries(mini_infer_phase6 PRIVATE mini_infer_core)
+
+add_executable(mini_infer_phase10 benchmarks/bench_phase10.cpp)
+target_link_libraries(mini_infer_phase10 PRIVATE mini_infer_core)

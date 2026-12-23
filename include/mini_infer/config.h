@@ -25,6 +25,15 @@ enum class QuantType : uint32_t {
     Q8_0      = 1,
 };
 
+enum class KVDType : uint8_t {
+    FP32 = 0,
+    FP16 = 1,
+};
+
+inline const char* kv_dtype_name(KVDType d) {
+    return (d == KVDType::FP16) ? "FP16" : "FP32";
+}
+
 struct RopeScalingConfig {
     bool  enabled                          = false;
     float factor                           = 1.0f;
@@ -44,6 +53,7 @@ struct ModelConfig {
     float   rms_norm_eps = 1e-5f;
     float   rope_theta   = 10000.0f;
     int32_t kv_block_size = 16;
+    KVDType kv_dtype      = KVDType::FP32;
     QuantType quant_type = QuantType::NONE_FP32;
     int32_t group_size   = 32;
 

@@ -389,3 +389,37 @@ code.todo            INFO   0 TODO/FIXME/stub markers
 docs.progress        PASS   updated 0.0 h ago
 tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 0, deleted test files: 0
 ```
+
+---
+
+## Phase 10 — `v2.0` Stage 1：单遍 Online Softmax、F16C `FP16` KV Cache、Block-Hash APC (LRU)、调度级 Chunked Prefill 与 Batch 稳态零堆分配
+
+- **完成内容**：
+  1. **模块 1（查表法 `constexpr` CRC32 & `-mf16c`）**：
+     - [minf_format.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/minf_format.h)：升级 `compute_crc32()` 为编译期生成 `constexpr std::array<uint32_t, 256> kCrc32Table` 查表实现（`MinfHeader` 严格保持 64B 向后兼容）。
+     - [CMakeLists.txt](file:///d:/Antigravity%20IDE/Code/mini-infer/CMakeLists.txt)：非 MSVC 分支显式开启 `-mf16c`，并注册 `mini_infer_phase10` 基准目标。
+  2. **模块 2（单遍 Online Softmax + F16C `FP16` KV Cache）**：
+     - [config.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/config.h)、[paged_kv_cache.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/paged_kv_cache.h)、[paged_kv_cache.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/kv_cache/paged_kv_cache.cpp)：
+       - 彻底消灭 `scores` 物化缓冲与双遍 K/V 扫描，改为栈上累加器（`head_dim <= 256`）单遍 Online Softmax，`Arena` 临时分配降为 **`0` 字节**。
+       - 新增 `KVDType::FP16` 字节池（`_mm256_cvtps_ph` 写入、`_mm256_cvtph_ps` 在线解压点积/FMA），CLI 支持 `--kv-dtype fp32|fp16`（默认 `fp32` 保持 100% 兼容）。
+  3. **模块 3（vLLM 风格 64-bit 链式 Block-Hash 自动前缀缓存 + O(1) LRU）**：
+     - 实现 `set_prefix_caching(bool)`（默认 `false`）、零堆分配侵入式双向链表 `evictable_lru_`、扁平开放寻址哈希表（Knuth Algorithm R 后移删除，零墓碑/零分配）、`estimate_prefix_match()` / `match_or_fork_prefix()`（100% 整块命中仍强制保留至少 1 个末尾 token 走前向以产出首步 logits），以及 `used_blocks + free_blocks + evictable_blocks == total_blocks` 严格守恒。
+  4. **模块 4（调度级 Token-Budgeted Chunked Prefill、Per-Request 采样与 Batch 稳态零堆分配）**：
+     - [sampler.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/sampler.h)、[sampler.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/engine/sampler.cpp)、[scheduler.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/scheduler.h)、[scheduler.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/engine/scheduler.cpp)、[llama_model.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/model/llama_model.cpp)：
+       - 支持独立 `SamplerConfig` + 确定性 `std::mt19937`（同批混跑 Greedy 与 Top-K/Top-P 互不污染 RNG）、多 `stop_token_ids` 与超限请求快速拒绝；
+       - 新增 `forward_prefill_slice`（中间 chunk 跳过 `lm_head`）与 `max_prefill_tokens_per_step` 跨步分块准入；
+       - 全部 `step()` 临时 `std::vector` 提升为预 `reserve` 成员变量并改为原地压缩，实现 Batched Serve 稳态 **`0` 次堆分配**。
+  5. **新增 4 套单测（[test_all.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/tests/test_all.cpp)，总数 `17/17` 全过，`-DMINI_INFER_WERROR=ON` 0 warning）**：
+     - `test_online_softmax_and_fp16_kv_cache`
+     - `test_auto_block_hash_prefix_cache_lru`
+     - `test_scheduler_chunked_prefill_and_per_request_sampling`
+     - `test_batch_scheduler_zero_heap_alloc`（`32` 步 × `B=4` × `{AVX2_FP32+FP32KV, AVX2_INT8+FP16KV}` = **`0` 次堆分配**）
+
+### 真实模型实测结果（`Qwen2.5-0.5B-Instruct Q8_0`，`build/bench_phase10.json`，`t=4`）
+
+| 基准项 | 实测指标 |
+| :--- | :--- |
+| **Bench 1 — `64 MB` KV 并发容量 & 质量** | `FP32 KV`: `170` blocks → **`17`** 并发（`160` tok）；`FP16 KV`: `341` blocks → **`34`** 并发（**`2.00x`** vs FP32 KV，**`34.00x`** vs 连续预分配）；`FP16 vs FP32 KV` Greedy **`32/32`** 一致；PPL(`259` tok)：`FP32` 模型 `81.6333 -> 81.6448` (**`0.0141%`**)，`Q8_0` 模型 `81.7263 -> 80.7802` (`1.1576%`)；`eval_ppl.py` (`FP32 vs Q8_0`, FP32 KV) = **`0.1140%`**（`< 1%`） |
+| **Bench 2 — 自动 Block-Hash APC + LRU** | `4` 组不同 System Prompt × `4` 查询（`16` 请求）：Greedy **`16/16`** 一致；`hits=48, misses=27`（命中率 **`64.00%`**）；平均 TTFT `3715.08 ms -> 2336.80 ms`（**`1.59x`** 加速）；`peak_evictable=37`, `peak_phys_util=0.9475`, `conserved=true` |
+| **Bench 3 — 调度级 Chunked Prefill ITL** | `4` 条活跃 Decode + `1` 条 `1042`-token 长 Prompt：Greedy **`5/5`** 一致；全量 Prefill `P50=25.96 ms, P99=6290.82 ms, max=8846.55 ms` vs Chunked(`128`) `P50=36.63 ms, P99=1637.61 ms, max=1653.12 ms`（**P99 降低 `3.84x`**, **max 降低 `5.35x`**） |
+| **Bench 4 — `constexpr` 查表 CRC32 (`--inspect`)** | `293/293` 张量 bit-exact 一致；预热 `mmap` 页面后 `7275.45 ms -> 2298.70 ms`（**`3.17x`** 实测提速，受单字节 Sarwate 查表串行依赖链限制） |
