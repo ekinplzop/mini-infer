@@ -1832,14 +1832,14 @@ void test_spin_thread_pool_zero_alloc() {
             }
         });
     }
-    // Nested call must execute inline without deadlock or heap allocation
-    int32_t nested_sum = 0;
-    pool.parallel_for_1d(0, 64, 8, [&](int32_t b, int32_t e, int32_t tid) {
-        if (tid == 0) {
-            pool.parallel_for_1d(b, e, 2, [&](int32_t nb, int32_t ne, int32_t) {
-                for (int32_t i = nb; i < ne; ++i) nested_sum += 1;
-            });
-        }
+    // Nested call must execute inline without deadlock or heap allocation across all threads
+    std::atomic<int32_t> nested_sum{0};
+    pool.parallel_for_1d(0, 64, 8, [&](int32_t b, int32_t e, int32_t) {
+        pool.parallel_for_1d(b, e, 2, [&](int32_t nb, int32_t ne, int32_t) {
+            for (int32_t i = nb; i < ne; ++i) {
+                nested_sum.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
     });
     g_track_allocs.store(false, std::memory_order_release);
     const std::size_t allocs = g_heap_alloc_count.load(std::memory_order_acquire);
@@ -1851,7 +1851,7 @@ void test_spin_thread_pool_zero_alloc() {
             break;
         }
     }
-    CHECK_TRUE(nested_sum > 0, "ThreadPool nested inline execution did not run");
+    CHECK_TRUE(nested_sum.load(std::memory_order_relaxed) == 64, "ThreadPool nested inline execution count mismatch");
 
     std::cout << "  [PASS] test_spin_thread_pool_zero_alloc (200 dispatches x 4 threads = 0 heap allocs)\n";
 }
