@@ -395,8 +395,8 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 0, d
 ## Phase 10 — `v2.0` Stage 1：单遍 Online Softmax、F16C `FP16` KV Cache、Block-Hash APC (LRU)、调度级 Chunked Prefill 与 Batch 稳态零堆分配
 
 - **完成内容**：
-  1. **模块 1（查表法 `constexpr` CRC32 & `-mf16c`）**：
-     - [minf_format.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/minf_format.h)：升级 `compute_crc32()` 为编译期生成 `constexpr std::array<uint32_t, 256> kCrc32Table` 查表实现（`MinfHeader` 严格保持 64B 向后兼容）。
+  1. **模块 1（`constexpr` Slicing-by-8 查表 CRC32 & `-mf16c`）**：
+     - [minf_format.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/minf_format.h)：升级 `compute_crc32()` 为编译期生成 `constexpr std::array<std::array<uint32_t, 256>, 8> kCrc32SliceTables` Slicing-by-8 端序无关查表实现（`MinfHeader` 严格保持 64B 向后兼容）。
      - [CMakeLists.txt](file:///d:/Antigravity%20IDE/Code/mini-infer/CMakeLists.txt)：非 MSVC 分支显式开启 `-mf16c`，并注册 `mini_infer_phase10` 基准目标。
   2. **模块 2（单遍 Online Softmax + F16C `FP16` KV Cache）**：
      - [config.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/config.h)、[paged_kv_cache.h](file:///d:/Antigravity%20IDE/Code/mini-infer/include/mini_infer/paged_kv_cache.h)、[paged_kv_cache.cpp](file:///d:/Antigravity%20IDE/Code/mini-infer/src/kv_cache/paged_kv_cache.cpp)：
@@ -420,9 +420,9 @@ tests.integrity      PASS   removed assertions: 0, tolerance lines changed: 0, d
 | 基准项 | 实测指标 |
 | :--- | :--- |
 | **Bench 1 — `64 MB` KV 并发容量 & 质量** | `FP32 KV`: `170` blocks → **`17`** 并发（`160` tok）；`FP16 KV`: `341` blocks → **`34`** 并发（**`2.00x`** vs FP32 KV，**`34.00x`** vs 连续预分配）；`FP16 vs FP32 KV` Greedy **`32/32`** 一致；PPL(`259` tok)：`FP32` 模型 `81.6333 -> 81.6448` (**`0.0141%`**)，`Q8_0` 模型 `81.7263 -> 80.7802` (`1.1576%`)；`eval_ppl.py` (`FP32 vs Q8_0`, FP32 KV) = **`0.1140%`**（`< 1%`） |
-| **Bench 2 — 自动 Block-Hash APC + LRU** | `4` 组不同 System Prompt × `4` 查询（`16` 请求）：Greedy **`16/16`** 一致；`hits=48, misses=27`（命中率 **`64.00%`**）；平均 TTFT `3715.08 ms -> 2336.80 ms`（**`1.59x`** 加速）；`peak_evictable=37`, `peak_phys_util=0.9475`, `conserved=true` |
-| **Bench 3 — 调度级 Chunked Prefill ITL** | `4` 条活跃 Decode + `1` 条 `1042`-token 长 Prompt：Greedy **`5/5`** 一致；全量 Prefill `P50=25.96 ms, P99=6290.82 ms, max=8846.55 ms` vs Chunked(`128`) `P50=36.63 ms, P99=1637.61 ms, max=1653.12 ms`（**P99 降低 `3.84x`**, **max 降低 `5.35x`**） |
-| **Bench 4 — `constexpr` 查表 CRC32 (`--inspect`)** | `293/293` 张量 bit-exact 一致；预热 `mmap` 页面后 `7275.45 ms -> 2298.70 ms`（**`3.17x`** 实测提速，受单字节 Sarwate 查表串行依赖链限制） |
+| **Bench 2 — 自动 Block-Hash APC + LRU** | `4` 组不同 System Prompt × `4` 查询（`16` 请求）：Greedy **`16/16`** 一致；`hits=48, misses=27`（命中率 **`64.00%`**）；平均 TTFT `3695.93 ms -> 2395.16 ms`（**`1.54x`** 加速）；`peak_evictable=37`, `peak_phys_util=0.9475`, `conserved=true` |
+| **Bench 3 — 调度级 Chunked Prefill ITL** | `4` 条活跃 Decode + `1` 条 `1042`-token 长 Prompt：Greedy **`5/5`** 一致；全量 Prefill `P50=27.96 ms, P99=5700.85 ms, max=8013.22 ms` vs Chunked(`128`) `P50=34.03 ms, P99=1785.93 ms, max=1871.61 ms`（**P99 降低 `3.19x`**, **max 降低 `4.28x`**） |
+| **Bench 4 — `constexpr` Slicing-by-8 CRC32 (`--inspect`)** | `293/293` 张量 bit-exact 一致；预热 `mmap` 页面后 `7791.97 ms -> 684.90 ms`（**`11.38x`** 提速，打破单字节串行依赖链） |
 
 ### Phase 10 `scripts/audit.ps1 -Since v1.1.0` 汇总表
 
