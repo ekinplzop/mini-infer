@@ -26,6 +26,9 @@ struct Args {
     std::string qwen15_q8 = "models/qwen2.5-1.5b-instruct-q8_0.minf";
     std::string qwen15_q4 = "models/qwen2.5-1.5b-instruct-q4_0.minf";
     std::string qwen15_fp = "models/qwen2.5-1.5b-instruct-fp32.minf";
+    std::string llama1b_q8 = "models/llama-3.2-1b-instruct-q8_0.minf";
+    std::string llama1b_q4 = "models/llama-3.2-1b-instruct-q4_0.minf";
+    std::string llama1b_fp = "models/llama-3.2-1b-instruct-fp32.minf";
     std::string out_json  = "build/bench_phase11.json";
     int32_t prompt_len = 128;
     int32_t gen_len    = 64;
@@ -238,6 +241,42 @@ int main() {
         }
     }
 
+    // Bench 2C: Llama-3.2-1B-Instruct Q4_0 vs Q8_0 vs FP32 PPL
+    PerfRow l1_q8_t4{}, l1_q4_t4{}, l1_q4_t12{};
+    std::vector<int32_t> llama_ppl_tokens;
+    double ppl_l1_fp = 0.0, ppl_l1_q8 = 0.0, ppl_l1_q4 = 0.0;
+    if (std::filesystem::exists(args.llama1b_q8) && std::filesystem::exists(args.llama1b_q4)) {
+        std::cout << "\n[Bench 2C] Llama-3.2-1B-Instruct Q4_0 vs Q8_0...\n";
+        {
+            auto ml1_q8 = LlamaModel::load_from_minf(args.llama1b_q8, BackendType::AVX2_INT8, true);
+            llama_ppl_tokens = ml1_q8->tokenizer().encode(ppl_text);
+            l1_q8_t4 = measure_model(*ml1_q8, 4, hw_vnni, args.prompt_len, args.gen_len, 2);
+            ppl_l1_q8 = eval_ppl(*ml1_q8, llama_ppl_tokens, 4);
+            std::cout << std::fixed << std::setprecision(2)
+                      << "  Llama-3.2-1B Q8_0 (" << l1_q8_t4.weight_mb << " MB, ppl_tok=" << llama_ppl_tokens.size()
+                      << "): t=4 prefill=" << l1_q8_t4.prefill_tok_s
+                      << " tok/s decode=" << l1_q8_t4.decode_tok_s << " tok/s | ppl=" << ppl_l1_q8 << "\n";
+        }
+        {
+            auto ml1_q4 = LlamaModel::load_from_minf(args.llama1b_q4, BackendType::AVX2_Q4, false);
+            l1_q4_t4 = measure_model(*ml1_q4, 4, hw_vnni, args.prompt_len, args.gen_len, 2);
+            l1_q4_t12 = measure_model(*ml1_q4, 12, hw_vnni, args.prompt_len, args.gen_len, 2);
+            ppl_l1_q4 = eval_ppl(*ml1_q4, llama_ppl_tokens, 4);
+            std::cout << std::fixed << std::setprecision(2)
+                      << "  Llama-3.2-1B Q4_0 (" << l1_q4_t4.weight_mb << " MB): t=4 prefill=" << l1_q4_t4.prefill_tok_s
+                      << " tok/s decode=" << l1_q4_t4.decode_tok_s << " tok/s ("
+                      << (l1_q4_t4.decode_tok_s / l1_q8_t4.decode_tok_s) << "x vs Q8_0) | t=12 decode="
+                      << l1_q4_t12.decode_tok_s << " tok/s | ppl=" << ppl_l1_q4 << "\n";
+        }
+        if (std::filesystem::exists(args.llama1b_fp)) {
+            auto ml1_fp = LlamaModel::load_from_minf(args.llama1b_fp, BackendType::AVX2_FP32, false);
+            ppl_l1_fp = eval_ppl(*ml1_fp, llama_ppl_tokens, 4);
+            std::cout << "  Llama-3.2-1B FP32 ppl=" << ppl_l1_fp
+                      << " | Q8_0 diff=" << (std::fabs(ppl_l1_q8 - ppl_l1_fp) / ppl_l1_fp * 100.0) << "%"
+                      << " | Q4_0 diff=" << (std::fabs(ppl_l1_q4 - ppl_l1_fp) / ppl_l1_fp * 100.0) << "%\n";
+        }
+    }
+
     std::filesystem::create_directories(std::filesystem::path(args.out_json).parent_path());
     std::ofstream jf(args.out_json);
     jf << std::fixed << std::setprecision(4)
@@ -283,6 +322,21 @@ int main() {
        << "    \"ppl_q8_0\": " << ppl_15_q8 << ",\n"
        << "    \"ppl_q4_0\": " << ppl_15_q4 << ",\n"
        << "    \"q4_ppl_rel_diff_pct\": " << (ppl_15_fp > 0 ? std::fabs(ppl_15_q4 - ppl_15_fp) / ppl_15_fp * 100.0 : 0.0) << "\n"
+       << "  },\n"
+       << "  \"llama1b_summary\": {\n"
+       << "    \"ppl_tokens\": " << llama_ppl_tokens.size() << ",\n"
+       << "    \"q8_weight_mb\": " << l1_q8_t4.weight_mb << ",\n"
+       << "    \"q8_t4_prefill_tok_s\": " << l1_q8_t4.prefill_tok_s << ",\n"
+       << "    \"q8_t4_decode_tok_s\": " << l1_q8_t4.decode_tok_s << ",\n"
+       << "    \"q4_weight_mb\": " << l1_q4_t4.weight_mb << ",\n"
+       << "    \"q4_t4_prefill_tok_s\": " << l1_q4_t4.prefill_tok_s << ",\n"
+       << "    \"q4_t4_decode_tok_s\": " << l1_q4_t4.decode_tok_s << ",\n"
+       << "    \"q4_t12_decode_tok_s\": " << l1_q4_t12.decode_tok_s << ",\n"
+       << "    \"ppl_fp32\": " << ppl_l1_fp << ",\n"
+       << "    \"ppl_q8_0\": " << ppl_l1_q8 << ",\n"
+       << "    \"ppl_q4_0\": " << ppl_l1_q4 << ",\n"
+       << "    \"q8_ppl_rel_diff_pct\": " << (ppl_l1_fp > 0 ? std::fabs(ppl_l1_q8 - ppl_l1_fp) / ppl_l1_fp * 100.0 : 0.0) << ",\n"
+       << "    \"q4_ppl_rel_diff_pct\": " << (ppl_l1_fp > 0 ? std::fabs(ppl_l1_q4 - ppl_l1_fp) / ppl_l1_fp * 100.0 : 0.0) << "\n"
        << "  }\n"
        << "}\n";
 

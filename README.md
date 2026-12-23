@@ -22,12 +22,12 @@ Measured on **Intel Core i5-13500HX (6P + 8E, 24 MB L3, AVX2 + FMA + F16C + AVX-
 | Model | Arch / GQA | `Q8_0` Weight MB (`mmap`) | `Q4_0` Weight MB (`mmap`) | HF FP32 Max L2 Err / Greedy | Tokenizer Parity vs HF | `Q8_0` / `Q4_0` PPL Diff | `Q8_0` Prefill / Decode (`t=4`, `v2.0`) | `Q4_0` Decode (`t=4`, `v2.0`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`Qwen2.5-0.5B-Instruct`** | 24L, `d=896`, 14:2, QKV bias | **530.24 MB** (`3.55x`) | **338.28 MB** (`5.57x` total) | `6.083e-6` / **`32/32`** | **`1,758/1,758`** (100%) | `0.81%` / `21.38%`* | **293.26 / 68.18 tok/s** (AVX2 `68.91`) | **89.85 tok/s** (`1.32x`) |
-| **`Llama-3.2-1B-Instruct`** | 16L, `d=2048`, 32:8, Llama-3 RoPE | **1,326.07 MB** (`3.54x`) | — | `2.135e-6` / **`32/32`** | **`1,290/1,290`** (100%) | **`0.19%`** / — | 87.57 / 25.02 tok/s (`v1.1` OpenMP) | — |
+| **`Llama-3.2-1B-Instruct`** | 16L, `d=2048`, 32:8, Llama-3 RoPE | **1,326.07 MB** (`3.54x`) | **804.07 MB** (`5.85x` total) | `2.135e-6` / **`32/32`** | **`1,290/1,290`** (100%) | **`0.02%`** / `28.60%`* | **125.08 / 27.77 tok/s** | **39.78 tok/s** (`1.43x`, `t=12: 40.88`) |
 | **`Qwen2.5-1.5B-Instruct`** | 28L, `d=1536`, 12:2, QKV bias | **1,656.62 MB** (`3.55x`) | **953.78 MB** (`5.97x` total) | `3.239e-5` / **`32/32`** | **`1,250/1,250`** (100%) | `1.11%` / `8.88%`* | **85.98 / 22.61 tok/s** | **34.07 tok/s** (`1.51x`) |
 
-> \* **Q4_0 Scale Choice Note**: `export_hf.py` uses asymmetric range-preserving scale `d = max(max/7, -min/8)` with `embed_tokens` in `Q8_0` (`tie_word_embeddings=1`). On the 259-token bilingual PPL benchmark, this achieves **2.16x lower PPL degradation** on `Qwen2.5-1.5B` (`+8.88%`) than `llama.cpp`'s standard signed `d = max / -8.0` (`+19.18%`), while preserving coherent multi-turn Chinese/English & C++ code generation (see `v2.0` smoke test below). Smaller `0.5B` models are inherently more sensitive to 4-bit weight quantization (`+21.38%`), so `Q8_0` is recommended for `0.5B` quality and `Q4_0` for peak speed / `1.5B` sub-1 GB footprint.
+> \* **Q4_0 Scale Choice Note**: `export_hf.py` uses asymmetric range-preserving scale `d = max(max/7, -min/8)` with `embed_tokens` in `Q8_0` (`tie_word_embeddings=1`). On the 259-token bilingual PPL benchmark, this achieves **2.16x lower PPL degradation** on `Qwen2.5-1.5B` (`+8.88%`) than `llama.cpp`'s standard signed `d = max / -8.0` (`+19.18%`), while preserving coherent multi-turn Chinese/English & C++ code generation (see `v2.0` smoke test below). Smaller `0.5B` / `1B` models are inherently more sensitive to 4-bit weight quantization (`+21.38%` / `+28.60%`), so `Q8_0` is recommended for `0.5B`/`1B` quality and `Q4_0` for peak speed / sub-1 GB footprint.
 
-> *Effective DDR5 Decode Bandwidth Consistency (`v2.0`, `t=4` P-cores)*: `338×89.85 ≈ 30.4 GB/s`, `530×68.91 ≈ 36.5 GB/s`, `954×34.07 ≈ 32.5 GB/s`, `1657×22.61 ≈ 37.5 GB/s` — decode throughput tracks weight bytes right against dual-channel DDR5 bandwidth.
+> *Effective DDR5 Decode Bandwidth Consistency (`v2.0`, `t=4` P-cores)*: `338×89.85 ≈ 30.4 GB/s`, `530×68.91 ≈ 36.5 GB/s`, `804×39.78 ≈ 32.0 GB/s`, `1326×27.77 ≈ 36.8 GB/s`, `954×34.07 ≈ 32.5 GB/s`, `1657×22.61 ≈ 37.5 GB/s` — decode throughput tracks weight bytes right against dual-channel DDR5 bandwidth.
 
 *(Cross-platform CI configured via [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for `ubuntu-latest` GCC and `windows-latest` MSYS2 MinGW64 `-Werror` builds + `mini_infer_tests`. **`-mavxvnni` is NOT enabled globally** — AVX-VNNI kernels compile per-function via `__attribute__((target("avx2,fma,avxvnni")))` with runtime CPUID + `XGETBV` dispatch so AMD EPYC runners never hit `SIGILL`.)*
 
@@ -204,10 +204,11 @@ python tools/export_hf.py --hf-dir models/Qwen2.5-1.5B-Instruct --out models/qwe
 
 # Llama-3.2-1B-Instruct (auto-sets kMinfFlagLlama3Rope + kMinfFlagLlama3Tokenizer; auto-detects Llama-3 Instruct chat template)
 python tools/export_hf.py --hf-dir models/Llama-3.2-1B-Instruct --out models/llama-3.2-1b-instruct-q8_0.minf --quant q8_0
+python tools/export_hf.py --hf-dir models/Llama-3.2-1B-Instruct --out models/llama-3.2-1b-instruct-q4_0.minf --quant q4_0
 
 .\build\mini_infer_cli.exe --model models/qwen2.5-0.5b-instruct-q8_0.minf --inspect
 .\build\mini_infer_cli.exe --model models/qwen2.5-1.5b-instruct-q4_0.minf --chat --backend q4 --kv-dtype fp16 --threads 4 --max-tokens 192
-.\build\mini_infer_cli.exe --model models/llama-3.2-1b-instruct-q8_0.minf --chat --backend int8 --threads 4 --max-tokens 192
+.\build\mini_infer_cli.exe --model models/llama-3.2-1b-instruct-q4_0.minf --chat --backend q4 --kv-dtype fp16 --threads 4 --max-tokens 192
 ```
 
 ### 3. Run All Verification Gates & Benchmarks
