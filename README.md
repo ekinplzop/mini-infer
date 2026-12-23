@@ -37,7 +37,7 @@ Measured on **Intel Core i5-13500HX (6P + 8E, 24 MB L3, AVX2 + FMA + F16C + AVX-
 
 ```mermaid
 flowchart LR
-    HF["HF safetensors + tokenizer.json"] -->|"tools/export_hf.py (--quant fp32|q8_0|q4_0)"| MINF[".minf v2 (64B Header + 128B Dir + Slicing-by-8 CRC32)"]
+    HF["HF safetensors + tokenizer.json"] -->|"tools/export_hf.py (--quant fp32/q8_0/q4_0)"| MINF[".minf v2 (64B Header + 128B Dir + Slicing-by-8 CRC32)"]
     MINF -->|"mmap zero-copy"| W["FP32 / Q8_0 / Q4_0 Weight Views"]
     REQ["Text Prompt / --chat"] --> TOK["Pure-C++ Qwen2 & Llama-3 BPE (NFC/No-NFC + 7-branch Split)"]
     TOK --> SCHED["ContinuousBatchScheduler (Chunked Prefill + Block-Hash APC + Per-Req RNG)"]
@@ -50,7 +50,7 @@ flowchart LR
 
 ### Verified Engineering Highlights (`v2.0.0`, Phases 0 – 11)
 - **Exact HuggingFace Alignment**: All 26 tensors (`embedding`, `layer_00..23`, `final_norm`, `logits`) match HF `Qwen2.5-0.5B-Instruct` FP32 with worst L2 relative error **`6.083e-06`** (`< 1e-3` gate) and **`32/32`** exact greedy token match; `Llama-3.2-1B` achieves **`2.135e-06`** and `Qwen2.5-1.5B` **`3.239e-05`**.
-- **Pure-C++ Qwen2 & Llama-3 Byte-Level BPE + Streaming UTF-8**: Zero external runtime dependencies (no `std::regex`, no JSON lib); implements Special Token splitting, UAX #15 NFC (skipped for Llama-3), 7-branch codepoint pre-tokenizer (`\p{N}` vs `\p{N}{1,3}`), min-heap BPE merges, and `StreamingDecoder` byte buffering (**`4,298/4,298`** gate cases + **`1,142`** blind adversarial cases = 100% match vs HF `AutoTokenizer`).
+- **Pure-C++ Qwen2 & Llama-3 Byte-Level BPE + Streaming UTF-8**: Zero external runtime dependencies (no `std::regex`, no JSON lib); implements Special Token splitting, UAX #15 NFC (skipped for Llama-3), 7-branch codepoint pre-tokenizer (`\p{N}` vs `\p{N}{1,3}`), min-heap BPE merges, and `StreamingDecoder` byte buffering (**4,298/4,298** gate cases + **1,142** blind adversarial cases = 100% match vs HF `AutoTokenizer`).
 - **Proven Zero-Heap-Allocation Single & Batched Decode**: Pre-allocated 64B-aligned `ArenaAllocator` (`ArenaScope` RAII rollback), `0 B` Attention `scores` via single-pass Online Softmax, pre-reserved `PagedKVCache` block tables & scheduler vectors, min-heap Top-K `Sampler`, and function-pointer trampoline `ThreadPool` — verified via global `::operator new` / `new[]` hooks (`nm` `_Znwy` bound) to perform **`0` heap allocations** across 64-step single decode, 32-step `B=4` batched decode (`FP32+FP32KV`, `Q8_0+FP16KV`, `Q4_0+FP16KV`), and 200 `ThreadPool` dispatches.
 - **Offline `Q8_0` & `Q4_0` W4A8 + Zero-Traffic `AVX-VNNI`**: `Q8_0` (`3.55x`, `0.19%–1.11%` PPL diff) shifts weights in-register (`w + 128`) with `_mm256_dpbusd_epi32` to eliminate extra weight-sum DRAM streams; `Q4_0` (`18 B/grp = 7.11x` body, split-half nibble packing + FP16 scales) uses `sum(q_w * q_x) - 8 * sum(q_x)` with zero inner-loop sign flips, boosting `1.5B` decode **`1.51x`** (`22.61 -> 34.07 tok/s`) and `0.5B` decode to **`89.85 tok/s`**.
 - **Single-Pass Online Softmax + F16C `FP16` KV + Block-Hash APC (LRU)**: Eliminates `scores` materialization, doubles `64 MB` KV capacity (`17 -> 34` active sequences, `34.0x` vs static pre-alloc), automatically caches full 16-token blocks via 64-bit chained hashes + Knuth Algorithm R open-addressing map + intrusive O(1) LRU (`64.00%` hit, `1.54x` TTFT), and preserves `used + free + evictable == total` & `physical_utilization <= 1.0`.
@@ -148,7 +148,7 @@ All Phase 6 gates measured on real 24-layer **`Qwen2.5-0.5B-Instruct` (`Q8_0`)**
 
 Captured directly from `mini_infer_cli.exe --model models/qwen2.5-0.5b-instruct-q8_0.minf --chat --backend int8 --threads 4 --temp 0 --max-tokens 192` showing zero-copy `Q8_0 mmap`, pure-C++ Chinese/English BPE tokenization, C++ code generation, and **incremental `PagedKVCacheManager` reuse across turns**:
 
-```text
+````text
 [mini-infer chat] Backend=AVX2_INT8 (type /exit or EOF to quit)
 User> 请记住暗号：天青色等烟雨。只回复“收到”两个字。
 [chat] Turn 1: reusing 0 KV tokens from cache, prefilling 49 new tokens
@@ -184,7 +184,7 @@ int main() {
 }
 ```
 [chat] Turn 3 generated 192 tokens (prefill=413.7 ms, decode=7503.2 ms, kv_len=305)
-```
+````
 
 ---
 

@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart LR
-    HF["HuggingFace Safetensors & tokenizer.json"] -->|"tools/export_hf.py (--quant fp32|q8_0)"| MINF[".minf v2 Binary (64B Header + 128B Dir + CRC32)"]
+    HF["HuggingFace Safetensors & tokenizer.json"] -->|"tools/export_hf.py (--quant fp32/q8_0/q4_0)"| MINF[".minf v2 Binary (64B Header + 128B Dir + CRC32)"]
     MINF -->|"MMapFile (Zero-Copy Virtual View)"| MODEL["LlamaModel (24 Layers, GQA 14:2, QKV Bias, RoPE Table)"]
     USER["User Prompt / Multi-Turn --chat"] --> TOK["Qwen2 Byte-Level BPE (Special -> NFC -> 7-Branch -> Merges)"]
     TOK --> SCHED["ContinuousBatchScheduler (Waiting / Running + Prefix Fork)"]
