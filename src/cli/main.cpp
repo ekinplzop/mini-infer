@@ -10,7 +10,6 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <omp.h>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -45,7 +44,7 @@ void print_usage() {
               << "  --tokens <ids>        Comma-separated token IDs (e.g. 1,2,3,4)\n"
               << "  --backend <mode>      naive | avx2 | int8 | q4 (default: avx2)\n"
               << "  --kv-dtype <type>     fp32 | fp16 (default: fp32)\n"
-              << "  --threads <N>         OpenMP thread count (default: runtime default)\n"
+              << "  --threads <N>         Worker thread count (default: hardware concurrency)\n"
               << "  --eval-ppl <toks.bin> Compute teacher-forced PPL on binary token IDs\n"
               << "  --max-tokens <N>      Max tokens to generate per turn (default: 64 in chat, 16 otherwise)\n"
               << "  --temp <float>        Sampling temperature (default: 0.0 greedy)\n"

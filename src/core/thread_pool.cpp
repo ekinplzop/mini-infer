@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <omp.h>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
@@ -192,9 +191,6 @@ void ThreadPool::parallel_for_1d_raw(
 
 void set_num_threads(int32_t num_threads) {
     ThreadPool::global().set_num_threads(num_threads);
-    if (num_threads > 0) {
-        omp_set_num_threads(num_threads);
-    }
 }
 
 int32_t get_num_threads() noexcept {

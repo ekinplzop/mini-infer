@@ -11,7 +11,7 @@ endif()
 
 option(MINI_INFER_WERROR "Treat compiler warnings as errors" OFF)
 
-find_package(OpenMP REQUIRED)
+find_package(Threads REQUIRED)
 
 add_library(mini_infer_core STATIC
     src/core/memory.cpp
@@ -44,7 +44,7 @@ else()
     )
 endif()
 
-target_link_libraries(mini_infer_core PUBLIC OpenMP::OpenMP_CXX)
+target_link_libraries(mini_infer_core PUBLIC Threads::Threads)
 
 add_executable(mini_infer_cli src/cli/main.cpp)
 target_link_libraries(mini_infer_cli PRIVATE mini_infer_core)

@@ -14,7 +14,6 @@
 #include <iomanip>
 #include <iostream>
 #include <numeric>
-#include <omp.h>
 #include <string>
 #include <unordered_map>
 #include <vector>

@@ -752,7 +752,7 @@ void test_zero_heap_alloc_decode() {
             CHECK_TRUE(model->forward_prefill(0, prompt, 0, kv, logits.data()), "prefill failed");
             int32_t tok = sampler.sample(logits.data(), cfg.vocab_size);
 
-            // Warmup 1 decode token so OpenMP thread pool is initialized before tracking
+            // Warmup 1 decode token so ThreadPool workers are initialized before tracking
             CHECK_TRUE(model->forward_token(0, tok, static_cast<int32_t>(prompt.size()), kv, logits.data()),
                        "warmup decode failed");
             tok = sampler.sample(logits.data(), cfg.vocab_size);
@@ -1784,7 +1784,7 @@ void test_batch_scheduler_zero_heap_alloc() {
             sched.submit(std::move(r));
         }
 
-        // Warm up: admit all 4 into running_ and run 1 batched decode step to initialize OpenMP/logits_buf_
+        // Warm up: admit all 4 into running_ and run 1 batched decode step to initialize ThreadPool/logits_buf_
         sched.step(*model, kv, sampler);
         sched.step(*model, kv, sampler);
         CHECK_TRUE(sched.running_count() == 4 && sched.waiting_count() == 0 && sched.prefilling_count() == 0,

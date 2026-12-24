@@ -41,12 +41,6 @@ jobs:
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
 
-      - name: Ensure OpenMP runtime (libgomp) is installed
-        run: |
-          if pacman -Si mingw-w64-ucrt-x86_64-libgomp >/dev/null 2>&1; then
-            pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-libgomp
-          fi
-
       - name: Configure (Release, -Werror)
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMINI_INFER_WERROR=ON
 

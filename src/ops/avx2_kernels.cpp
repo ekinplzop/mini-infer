@@ -5,7 +5,6 @@
 #include <cmath>
 #include <immintrin.h>
 #include <limits>
-#include <omp.h>
 
 namespace mini_infer {
 
@@ -194,7 +193,7 @@ void swiglu_avx2(float* out, const float* gate, const float* up, int32_t size) {
 }
 
 void gemv_fp32_avx2(float* y, const float* W, const float* x, int32_t out_dim, int32_t in_dim) {
-    const bool use_omp = (static_cast<int64_t>(out_dim) * in_dim) >= 32768;
+    const bool use_par = (static_cast<int64_t>(out_dim) * in_dim) >= 32768;
 
     auto dot_row = [x, in_dim](const float* row) -> float {
         __m256 acc0 = _mm256_setzero_ps();
@@ -258,7 +257,7 @@ void gemv_fp32_avx2(float* y, const float* W, const float* x, int32_t out_dim, i
         y[r + 1] = s1;
     }
     };
-    if (use_omp) {
+    if (use_par) {
         const int32_t grain = std::max<int32_t>(1, pairs / std::max<int32_t>(1, get_num_threads() * 4));
         ThreadPool::global().parallel_for_1d(0, pairs, grain, run_pairs);
     } else {
@@ -277,7 +276,7 @@ void gemv_fp32_qkv_avx2(
     const float* bq, const float* bk, const float* bv,
     const float* x, int32_t dim, int32_t kv_dim) {
     const int32_t total_rows = dim + 2 * kv_dim;
-    const bool use_omp = (static_cast<int64_t>(total_rows) * dim) >= 32768;
+    const bool use_par = (static_cast<int64_t>(total_rows) * dim) >= 32768;
 
     auto run_qkv = [&](int32_t b, int32_t e, int32_t) {
     for (int32_t idx = b; idx < e; ++idx) {
@@ -318,7 +317,7 @@ void gemv_fp32_qkv_avx2(
         *dst = sum + bias_val;
     }
     };
-    if (use_omp) {
+    if (use_par) {
         const int32_t grain = std::max<int32_t>(1, total_rows / std::max<int32_t>(1, get_num_threads() * 4));
         ThreadPool::global().parallel_for_1d(0, total_rows, grain, run_qkv);
     } else {
@@ -329,7 +328,7 @@ void gemv_fp32_qkv_avx2(
 void gemv_fp32_gate_up_swiglu_avx2(
     float* out, const float* w_gate, const float* w_up,
     const float* x, int32_t hidden_dim, int32_t dim) {
-    const bool use_omp = (static_cast<int64_t>(hidden_dim) * dim) >= 16384;
+    const bool use_par = (static_cast<int64_t>(hidden_dim) * dim) >= 16384;
 
     auto run_mlp = [&](int32_t b, int32_t e, int32_t) {
     for (int32_t r = b; r < e; ++r) {
@@ -367,7 +366,7 @@ void gemv_fp32_gate_up_swiglu_avx2(
         out[r] = silu * su;
     }
     };
-    if (use_omp) {
+    if (use_par) {
         const int32_t grain = std::max<int32_t>(1, hidden_dim / std::max<int32_t>(1, get_num_threads() * 4));
         ThreadPool::global().parallel_for_1d(0, hidden_dim, grain, run_mlp);
     } else {
@@ -449,7 +448,7 @@ inline void dispatch_fp32_gemm_tile(
 void gemm_fp32_avx2(float* C, const float* A, const float* W, int32_t M, int32_t N, int32_t K) {
     // C[M, N] = A[M, K] * W[N, K]^T
     // nb-outer tiling: each thread reuses W[n0..n1] in cache across all mb blocks (single weight read per step).
-    const bool use_omp = (static_cast<int64_t>(M) * N * K) >= 32768;
+    const bool use_par = (static_cast<int64_t>(M) * N * K) >= 32768;
     constexpr int32_t kTileN = 16;
     const int32_t m_blocks = (M + 3) / 4;
     const int32_t n_blocks = (N + kTileN - 1) / kTileN;
@@ -467,7 +466,7 @@ void gemm_fp32_avx2(float* C, const float* A, const float* W, int32_t M, int32_t
                 dispatch_fp32_gemm_tile(C, A, W, m0, std::min(4, M - m0), n0, n1, N, K);
             }
         };
-        if (use_omp) {
+        if (use_par) {
             ThreadPool::global().parallel_for_1d(0, total_tiles, grain, run_2d);
         } else {
             run_2d(0, total_tiles, 0);
@@ -486,7 +485,7 @@ void gemm_fp32_avx2(float* C, const float* A, const float* W, int32_t M, int32_t
             }
         }
     };
-    if (use_omp) {
+    if (use_par) {
         ThreadPool::global().parallel_for_1d(0, n_blocks, grain, run_nb);
     } else {
         run_nb(0, n_blocks, 0);

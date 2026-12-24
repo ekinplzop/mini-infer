@@ -11,10 +11,10 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <omp.h>
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace mini_infer;
@@ -226,7 +226,7 @@ void write_json_report(
     out << std::fixed << std::setprecision(3);
     out << "{\n";
     out << "  \"hardware\": {\n"
-        << "    \"omp_max_threads\": " << omp_get_max_threads() << ",\n"
+        << "    \"max_threads\": " << std::thread::hardware_concurrency() << ",\n"
         << "    \"best_decode_threads\": " << best_threads << "\n"
         << "  },\n";
     out << "  \"cold_cache_gemv\": {\n"
@@ -347,8 +347,9 @@ int main(int argc, char** argv) {
               << std::setw(16) << "Decode (tok/s)" << "\n"
               << std::string(74, '-') << "\n";
 
+    const int32_t hw_procs = std::max<int32_t>(1, static_cast<int32_t>(std::thread::hardware_concurrency()));
     for (int32_t t : thread_candidates) {
-        if (t > omp_get_num_procs()) continue;
+        if (t > hw_procs) continue;
         EndToEndRow res = bench_model_once(*q8_model, q8_path, BackendType::AVX2_INT8, t, prompt_len, gen_len, 2);
         ThreadSweepRow sr{t, res.prefill_ms, res.prefill_tok_s, res.decode_ms, res.decode_tok_s};
         sweep.push_back(sr);

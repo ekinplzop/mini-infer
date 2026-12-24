@@ -12,7 +12,6 @@
 #include <iomanip>
 #include <iostream>
 #include <numeric>
-#include <omp.h>
 #include <sstream>
 #include <string>
 #include <unordered_map>
